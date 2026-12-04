@@ -10,6 +10,7 @@ pub enum Page {
     Cert,
     Pem,
     Profile,
+    Pac,
     Missing,
 }
 
@@ -29,6 +30,7 @@ pub fn classify(method: &Method, uri: &Uri, headers: &HeaderMap, listen_port: u1
     }
     Some(match uri.path() {
         "/" | "/index.html" => Page::Home,
+        "/proxy.pac" => Page::Pac,
         "/cert" | "/cert.crt" | "/ca.crt" | "/ssl" => Page::Cert,
         "/cert.pem" | "/ca.pem" => Page::Pem,
         "/ios" | "/apple.mobileconfig" => Page::Profile,
@@ -43,14 +45,19 @@ pub fn render(
     cert_der: Option<&[u8]>,
     cert_pem: Option<&str>,
 ) -> Document {
-    let endpoint = phone_endpoint(seen_host, listen_port);
     match page {
-        Page::Home => Document {
-            status: 200,
-            content_type: "text/html; charset=utf-8",
-            filename: None,
-            body: home_html(&endpoint).into_bytes(),
-        },
+        Page::Home | Page::Pac => {
+            let Some(ip) = phone_ip(seen_host) else {
+                return if page == Page::Pac {
+                    Document { status: 503, content_type: "text/plain; charset=utf-8", filename: None,
+                        body: "请先在电脑上连接局域网，再重新获取代理配置。".as_bytes().to_vec() }
+                } else {
+                    Document { status: 200, content_type: "text/html; charset=utf-8", filename: None,
+                        body: r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>等待局域网 · TcpShow</title><h1>等待局域网地址</h1><p>请将电脑和手机连接同一 Wi-Fi，再刷新本页获取代理设置。</p><p><a href="/ios">iPhone 描述文件</a> · <a href="/cert.crt">Android CA 证书</a></p></html>"#.as_bytes().to_vec() }
+                };
+            };
+            connection_document(page, ip, listen_port)
+        }
         Page::Cert => {
             cert_document(cert_der, "application/x-x509-ca-cert", Some("TcpShow-CA.cer"), false, None)
         }
@@ -74,10 +81,7 @@ pub fn render(
             status: 404,
             content_type: "text/html; charset=utf-8",
             filename: None,
-            body: format!(
-                "<!doctype html><meta charset=\"utf-8\"><title>TcpShow</title><p>这个地址没有页面。</p><p><a href=\"/\">回到安装页</a></p>"
-            )
-            .into_bytes(),
+            body: "<!doctype html><meta charset=\"utf-8\"><title>TcpShow</title><p>这个地址没有页面。</p><p><a href=\"/\">回到安装页</a></p>".as_bytes().to_vec(),
         },
     }
 }
@@ -124,31 +128,12 @@ pub fn seen_host(uri: &Uri, headers: &HeaderMap) -> String {
         .to_string()
 }
 
-fn phone_endpoint(seen_host: &str, listen_port: u16) -> Endpoint {
-    let (name, _) = split_host_port(seen_host);
-    if let Ok(ip) = name.parse::<Ipv4Addr>() {
-        if !ip.is_loopback() && !ip.is_unspecified() {
-            return Endpoint {
-                ip: ip.to_string(),
-                port: listen_port,
-            };
-        }
-    }
-    if let Some(ip) = lan::preferred_ipv4() {
-        return Endpoint {
-            ip: ip.to_string(),
-            port: listen_port,
-        };
-    }
-    Endpoint {
-        ip: name,
-        port: listen_port,
-    }
-}
-
-struct Endpoint {
-    ip: String,
-    port: u16,
+fn phone_ip(seen_host: &str) -> Option<Ipv4Addr> {
+    let (host, _) = split_host_port(seen_host);
+    host.parse::<Ipv4Addr>()
+        .ok()
+        .filter(|ip| lan::ipv4_addrs().contains(ip))
+        .or_else(lan::preferred_ipv4)
 }
 
 fn our_host(uri: &Uri, headers: &HeaderMap, listen_port: u16) -> bool {
@@ -200,73 +185,59 @@ fn split_host_port(host: &str) -> (String, Option<u16>) {
     (host.to_string(), None)
 }
 
-fn home_html(endpoint: &Endpoint) -> String {
-    format!(
-        r#"<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TcpShow</title>
-<style>
-  body {{ margin:0; padding:24px; background:#111; color:#f4f4f5; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; }}
-  .note {{ background:#3a2a14; color:#f6d7a8; border-radius:12px; padding:12px 14px; }}
-  h1 {{ color:#e56b1a; font-size:32px; margin:0 0 8px; }}
-  h2 {{ font-size:22px; margin:28px 0 8px; }}
-  p, li {{ line-height:1.55; }}
-  .box {{ background:#1c1c1e; border-radius:16px; padding:16px 18px; margin:16px 0; }}
-  .label {{ color:#a1a1aa; font-size:14px; }}
-  .big {{ font-size:34px; font-weight:700; margin:2px 0 12px; word-break:break-all; }}
-  a.btn {{ display:block; background:#e56b1a; color:#111; text-align:center; text-decoration:none; font-weight:700; padding:16px; border-radius:14px; margin:10px 0; font-size:18px; }}
-  a.secondary {{ background:#2c2c30; color:#fff; }}
-  ol {{ padding-left:22px; }}
-  li {{ margin:12px 0; }}
-  .warn {{ color:#f6d7a8; }}
-</style>
-<h1>TcpShow</h1>
-<p class="note">用系统相机打开本页，不要用微信。先装证书，确认装上了，再改手机代理。代理填错或开太早，这个页面会打不开。</p>
-<p>手机和电脑要在同一个 Wi-Fi。</p>
-<div class="box">
-  <div class="label">服务器</div>
-  <div class="big">{ip}</div>
-  <div class="label">端口</div>
-  <div class="big">{port}</div>
-</div>
-<a class="btn" href="/ios">iPhone：下载描述文件</a>
-<a class="btn secondary" href="/cert.crt">Android：下载证书</a>
+fn connection_document(page: Page, ip: Ipv4Addr, port: u16) -> Document {
+    let (content_type, body) = if page == Page::Pac {
+        let endpoint = format!("{ip}:{port}");
+        let origin = if port == 80 {
+            format!("http://{ip}/")
+        } else {
+            format!("http://{endpoint}/")
+        };
+        let pac = format!(
+            r#"function FindProxyForURL(url, host) {{
+    if (host === "{ip}" && (url.indexOf("{origin}") === 0 || url.indexOf("http://{endpoint}/") === 0)) return "DIRECT";
+    if (url.indexOf("http:") === 0 || url.indexOf("https:") === 0) return "PROXY {endpoint}";
+    return "DIRECT";
+}}
+"#
+        );
+        ("application/x-ns-proxy-autoconfig", pac)
+    } else {
+        let html = include_str!("pairing.html")
+            .replace("{{PAC}}", &format!("http://{ip}:{port}/proxy.pac"))
+            .replace("{{IP}}", &ip.to_string())
+            .replace("{{PORT}}", &port.to_string());
+        ("text/html; charset=utf-8", html)
+    };
+    Document {
+        status: 200,
+        content_type,
+        filename: None,
+        body: body.into_bytes(),
+    }
+}
 
-<h2>iPhone</h2>
-<ol>
-  <li>点上面的「下载描述文件」。Safari 只会说「已下载描述文件」，这时还没装上。</li>
-  <li>打开「设置 → 通用 → VPN 与设备管理」。旧系统里叫「描述文件」或「描述文件与设备管理」。点 TcpShow CA → 安装，输入锁屏密码。</li>
-  <li>再打开「设置 → 通用 → 关于本机 → 证书信任设置」，把 TcpShow CA 的开关打开。这一步不做，HTTPS 网站打不开。</li>
-  <li>打开「设置 → 无线局域网」，点当前 Wi-Fi 右边的 ⓘ → 配置代理 → 手动。服务器填 {ip}，端口填 {port}。不要打开「鉴定」。</li>
-  <li>如果开了 iCloud 专用代理，到「设置 → Apple ID → iCloud → 专用代理」先关掉，否则有些流量不经过 TcpShow。</li>
-  <li>把 Safari 从后台划掉，再打开一个网站。电脑上的 TcpShow 会出现请求。</li>
-</ol>
-
-<h2>Android</h2>
-<p class="warn">下载完不要点通知栏或文件管理器里的证书。那样会提示安装不了。这个文件是 CA 根证书，没有私钥，不能当「VPN 和应用用户证书」来装。</p>
-<ol>
-  <li>点上面的「下载证书」，等 TcpShow-CA.cer 进「下载」文件夹。先不要改 Wi-Fi 代理。</li>
-  <li>打开系统设置，找到「加密与凭据」或「凭据存储」，点「安装证书」，一定选「CA 证书」。不要选「VPN 和应用用户证书」。</li>
-  <li>系统会警告流量可能被监控，点「仍然安装」，再选刚下载的 TcpShow-CA.cer。</li>
-  <li>装好后到「可信凭据 → 用户」里应能看到 TcpShow CA。看不到就是没装上。</li>
-  <li>打开 WLAN，长按当前 Wi-Fi → 修改网络 → 高级选项 → 代理 → 手动。主机名填 {ip}，端口填 {port}，保存。</li>
-  <li>用 Chrome 打开一个网站。Android 7 以上，很多 App 不信任用户安装的证书，Chrome 可以。银行类 App 通常抓不到 HTTPS。</li>
-</ol>
-<p>各品牌进「安装证书」的常见位置：</p>
-<ul>
-  <li>原生 / 像素：设置 → 安全性和隐私 → 更多安全和隐私设置 → 加密与凭据 → 安装证书 → CA 证书</li>
-  <li>小米 / 红米：设置 → 密码与安全 → 隐私 → 更多安全设置 → 加密与凭据 → 安装证书 → CA 证书</li>
-  <li>华为 / 荣耀：设置 → 安全 → 更多安全设置 → 加密和凭据 → 从存储设备安装 → CA 证书</li>
-  <li>三星：设置 → 安全与隐私 → 其他安全设置 → 从设备存储安装 → CA 证书</li>
-  <li>OPPO / 一加 / realme：设置 → 密码与安全 → 系统安全 → 凭据存储 → 安装证书 → CA 证书</li>
-  <li>vivo / iQOO：设置 → 安全 → 更多安全设置 → 加密与凭据 → 安装证书 → CA 证书</li>
-</ul>
-"#,
-        ip = endpoint.ip,
-        port = endpoint.port,
-    )
+pub fn check_document(https: bool) -> Document {
+    let (title, note) = if https {
+        (
+            "HTTPS 连接已建立",
+            "当前浏览器已通过 TcpShow 建立 TLS 连接。可以返回电脑，查看接下来的 HTTPS 请求。",
+        )
+    } else {
+        (
+            "HTTP 代理已连接",
+            "这条 HTTP 请求已经到达电脑上的 TcpShow。需要查看 HTTPS 时，请回到连接页安装证书。",
+        )
+    };
+    let body = format!(
+        r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · TcpShow</title></head><body style="margin:0;background:#101722;color:#edf4f6;font:16px/1.7 system-ui,sans-serif"><main style="max-width:35em;margin:12vh auto;padding:24px"><strong style="color:#71d9bc">TcpShow</strong><h1 style="font-size:29px">{title}</h1><p>{note}</p><p style="color:#afbdc9">关闭此标签页即可返回。</p></main></body></html>"##
+    );
+    Document {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        filename: None,
+        body: body.into_bytes(),
+    }
 }
 
 fn mobileconfig(der: &[u8]) -> String {
@@ -352,6 +323,68 @@ mod tests {
         assert!(text.contains("com.apple.security.root"));
         assert!(text.contains("MAEA"));
         assert_eq!(doc.filename, Some("TcpShow.mobileconfig"));
+    }
+
+    #[test]
+    fn pac_is_limited_to_the_local_listener() {
+        let uri = Uri::from_static("/proxy.pac");
+        let headers = host("localhost:8123");
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(classify(&method, &uri, &headers, 8123), Some(Page::Pac));
+        }
+        assert_eq!(
+            classify(&Method::POST, &uri, &headers, 8123),
+            Some(Page::Missing)
+        );
+        assert_eq!(classify(&Method::GET, &uri, &headers, 9000), None);
+        assert_eq!(
+            classify(
+                &Method::GET,
+                &Uri::from_static("http://example.org/proxy.pac"),
+                &headers,
+                8123
+            ),
+            None
+        );
+        let ip = Ipv4Addr::new(192, 168, 8, 12);
+        let doc = connection_document(Page::Pac, ip, 8123);
+        assert_eq!(doc.content_type, "application/x-ns-proxy-autoconfig");
+        let text = String::from_utf8(doc.body).unwrap();
+        assert!(text.contains("PROXY 192.168.8.12:8123"));
+        assert!(text.contains("http://192.168.8.12:8123/"));
+        assert!(text.contains("return \"DIRECT\";"));
+        let foreign = render(Page::Pac, "203.0.113.55:1234;untrusted", 8123, None, None);
+        assert!(!String::from_utf8(foreign.body)
+            .unwrap()
+            .contains("untrusted"));
+    }
+
+    #[test]
+    fn mobile_instructions_include_matching_endpoints_and_certificate_downloads() {
+        let doc = connection_document(Page::Home, Ipv4Addr::new(10, 5, 0, 23), 8123);
+        let html = String::from_utf8(doc.body).unwrap();
+        for expected in [
+            "http://10.5.0.23:8123/proxy.pac",
+            "value=\"10.5.0.23\"",
+            "value=\"8123\"",
+            "http://check.tcpshow.test/",
+            "https://check.tcpshow.test/",
+            "href=\"/ios\"",
+            "href=\"/cert.crt\"",
+            "恢复为原设置",
+            "setSelectionRange",
+            "长按",
+        ] {
+            assert!(html.contains(expected), "{expected}");
+        }
+        assert!(!html.contains("{{"));
+        for (https, title) in [(false, "HTTP 代理已连接"), (true, "HTTPS 连接已建立")] {
+            let response = check_document(https);
+            assert_eq!(response.status, 200);
+            let html = String::from_utf8(response.body).unwrap();
+            assert!(html.contains(title));
+            assert!(!html.contains("<script"));
+        }
     }
 
     fn host(value: &str) -> HeaderMap {

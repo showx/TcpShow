@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>手机连接 · TcpShow</title>
+<style>
+:root{color-scheme:dark;--bg:#101722;--surface:#171e28;--line:#324052;--ink:#edf4f6;--muted:#afbdc9;--accent:#71d9bc}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:620px;margin:auto;padding:32px 16px 50px}
+header{margin:0 4px 20px}.brand{font-weight:700;color:var(--accent);letter-spacing:.02em}
+h1{margin:4px 0;font-size:clamp(26px,7vw,40px);line-height:1.25}
+h2{font-size:19px;margin:0 0 10px;line-height:1.5}
+p{margin:8px 0;color:var(--muted)}ol{margin:8px 0;padding-left:1.5em}li+li{margin-top:5px}
+section,footer{margin:14px 0;padding:18px;border:1px solid var(--line);background:var(--surface);border-radius:12px}
+a{color:var(--accent)}button,input{font:inherit}
+button,.btn,label.switch{cursor:pointer;touch-action:manipulation}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:7px 15px;text-decoration:none;font-weight:650;border:1px solid var(--line);border-radius:7px;color:var(--ink);background:#243342}
+.btn.accent{background:var(--accent);border-color:var(--accent);color:#10231e}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.choices{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:9px;background:#101722}
+.switch{flex:1;min-width:0;text-align:center;padding:8px 3px;min-height:42px;border-radius:6px;color:var(--muted);font-weight:600}
+.device.choices{margin-bottom:16px}.mode.choices{margin:13px 0}
+.radio,.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#ios:checked~.device [for=ios],#android:checked~.device [for=android],#auto:checked~.mode [for=auto],#manual:checked~.mode [for=manual]{background:#293c42;color:var(--accent)}
+#ios:focus-visible~.device [for=ios],#android:focus-visible~.device [for=android],#auto:focus-visible~.mode [for=auto],#manual:focus-visible~.mode [for=manual]{outline:2px solid var(--accent)}
+#ios:checked~section .android,#android:checked~section .ios,#auto:checked~.manual,#manual:checked~.auto{display:none}
+.field{display:block;color:var(--muted);font-size:14px;margin-top:11px}
+.value{display:flex;align-items:stretch;gap:8px;margin-top:3px}
+.value input{min-width:0;flex:1;background:#101722;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:8px;font:16px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.value button{flex:none;background:#243342;color:var(--ink);border:1px solid var(--line);border-radius:7px;min-height:44px;padding:0 12px}button[hidden]{display:none}
+details{margin-top:12px;color:var(--muted)}summary{color:var(--accent);cursor:pointer}footer h2{font-size:16px}
+</style>
+</head>
+<body><main>
+<header><div class="brand">TcpShow</div><h1>连接手机</h1><p>保持手机和电脑在同一 Wi-Fi。先验证代理，再按需启用 HTTPS。</p></header>
+<input class="radio" type="radio" name="device" id="ios" checked><input class="radio" type="radio" name="device" id="android">
+<div class="choices device" role="group" aria-label="手机系统"><label class="switch" for="ios">iPhone / iPad</label><label class="switch" for="android">Android</label></div>
+
+<section><h2>1. 设置 Wi-Fi 代理</h2>
+<p class="ios">在「设置 → 无线局域网」点当前网络旁的 ⓘ，打开「配置代理」。记下原设置。</p>
+<p class="android">编辑当前 Wi-Fi，展开「高级选项 → 代理」。记下原设置。如果系统只有手动选项，在下面选择「手动」。</p>
+<input class="radio" type="radio" name="mode" id="auto" checked><input class="radio" type="radio" name="mode" id="manual">
+<div class="choices mode" role="group" aria-label="代理配置方式"><label class="switch" for="auto">自动 · PAC</label><label class="switch" for="manual">手动</label></div>
+<div class="auto"><p>在手机代理设置里选择「自动」或「代理自动配置」，粘贴以下地址并保存。</p>
+<label class="field" for="pac">自动配置 URL</label><div class="value"><input id="pac" value="{{PAC}}" readonly><button hidden type="button" data-copy="pac" aria-label="复制自动配置 URL">复制</button></div></div>
+<div class="manual"><p>选择「手动」，分别填写服务器和端口，保持身份验证关闭，然后保存。</p>
+<label class="field" for="ip">服务器</label><div class="value"><input id="ip" value="{{IP}}" readonly><button hidden type="button" data-copy="ip" aria-label="复制服务器">复制</button></div>
+<label class="field" for="port">端口</label><div class="value"><input id="port" value="{{PORT}}" readonly><button hidden type="button" data-copy="port" aria-label="复制端口">复制</button></div></div>
+<noscript><p>长按地址或端口即可复制。</p></noscript>
+</section>
+
+<section><h2>2. 验证 HTTP</h2><p>保存代理后打开测试页。看到「HTTP 代理已连接」就可以回电脑查看手机发出的 HTTP 请求。</p>
+<div class="actions"><a class="btn accent" href="http://check.tcpshow.test/" target="_blank" rel="noopener">验证 HTTP 连接</a></div>
+<details><summary>测试页打不开</summary><p>确认手机仍在同一 Wi-Fi、电脑的手机抓包已开启，端口与本页一致。若自动配置无效，试用手动代理。校园网或访客 Wi-Fi 可能隔离了设备。</p></details>
+</section>
+
+<section><h2>3. 启用 HTTPS</h2>
+<div class="ios"><p>需要查看 HTTPS 内容时，用 Safari 下载这台电脑的 CA 描述文件。</p>
+<div class="actions"><a class="btn" href="/ios">下载 iPhone 描述文件</a></div>
+<ol><li>在「设置 → 已下载描述文件」或「通用 → VPN 与设备管理」打开 TcpShow CA，按系统提示安装。</li>
+<li>在「设置 → 通用 → 关于本机 → 证书信任设置」启用对 TcpShow CA 的完全信任。</li></ol></div>
+<div class="android"><p>下载这台电脑的 CA 证书，然后从系统设置安装。</p>
+<div class="actions"><a class="btn" href="/cert.crt">下载 Android CA 证书</a></div>
+<ol><li>在系统设置中搜索「安装证书」或「加密与凭据」，选择「CA 证书」。</li>
+<li>选择下载的 TcpShow-CA.cer，按系统提示安装，然后用浏览器验证。部分应用有独立的证书信任设置。</li></ol></div>
+<div class="actions"><a class="btn" href="https://check.tcpshow.test/" target="_blank" rel="noopener">验证 HTTPS 连接</a></div>
+<details><summary>HTTP 成功，HTTPS 仍有证书警告</summary><p>检查安装的 CA 来自当前这台电脑。iPhone / iPad 还需打开完全信任。完成后重新打开浏览器，再点验证。</p></details>
+</section>
+
+<footer><h2>结束抓包</h2><p>先将当前 Wi-Fi 的代理恢复为原设置。原先未使用代理时，iPhone 选择「关闭」，Android 选择「无」。保存后再关闭电脑上的手机抓包。</p></footer>
+<span class="sr" id="copy-status" role="status"></span>
+</main>
+<script>
+if (/Android/i.test(navigator.userAgent)) document.getElementById('android').checked = true;
+document.querySelectorAll('[data-copy]').forEach(function(button) {
+  button.hidden = false;
+  button.addEventListener('click', async function() {
+    const input = document.getElementById(button.dataset.copy);
+    let copied = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(input.value); copied = true; } catch (_) {}
+    }
+    if (!copied) {
+      input.focus(); input.select(); input.setSelectionRange(0, input.value.length);
+      try { copied = document.execCommand('copy'); } catch (_) {}
+    }
+    button.textContent = copied ? '已复制' : '长按复制';
+    document.getElementById('copy-status').textContent = copied ? '已复制到剪贴板' : '请长按已选中的文字并复制';
+    setTimeout(function() {button.textContent = '复制';}, 1700);
+  });
+});
+</script>
+</body></html>

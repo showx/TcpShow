@@ -1,3 +1,7 @@
+mod connection;
+
+use crate::inspector::{Inspector, InspectorAction};
+use connection::Connection;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -5,17 +9,21 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, Button, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Id, Key, Label, Layout, RichText, Sense, Stroke, TextEdit, TextStyle, TextWrapMode, Vec2,
+    Id, Key, Label, Layout, RichText, Sense, Stroke, TextEdit, TextStyle, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
 
 use crate::ca::Ca;
-use crate::guide;
+use crate::composer::{Composer, ComposerAction, Draft};
+use crate::library::Library;
 use crate::proxy::ProxyHandle;
 use crate::store::{format_bytes, format_duration, Detail, Store, Summary};
 use crate::sysproxy;
 
-const ORANGE: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x1A);
+const ACCENT: Color32 = Color32::from_rgb(0x71, 0xD9, 0xBC);
+const SURFACE: Color32 = Color32::from_rgb(0x1B, 0x24, 0x30);
+const BORDER: Color32 = Color32::from_rgb(0x38, 0x48, 0x58);
+const MUTED: Color32 = Color32::from_rgb(0xAD, 0xBC, 0xCB);
 const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
 const BLUE: Color32 = Color32::from_rgb(0x6C, 0xB6, 0xFF);
 const AMBER: Color32 = Color32::from_rgb(0xE5, 0xA0, 0x4A);
@@ -24,20 +32,16 @@ const PURPLE: Color32 = Color32::from_rgb(0xC7, 0x92, 0xEA);
 
 enum Event {
     CertCheck(bool),
+    Exported(Result<(usize, usize, std::path::PathBuf), String>),
     CertInstalled(Result<(), String>),
-    SysProxy(Result<SysChange, String>),
-    PhoneReach { gen: u64, ok: bool },
-}
-
-struct SysChange {
-    enabled: bool,
-    service: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Request,
-    Response,
+    SysProxy {
+        active: bool,
+        result: Result<(), String>,
+    },
+    PhoneReach {
+        gen: u64,
+        ok: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -59,9 +63,14 @@ pub struct TcpShowApp {
     port: String,
     filter: String,
     applied_filter: String,
+    filter_error: Option<String>,
+    composer: Composer,
+    library: Library,
+    exporting: bool,
     recording: bool,
     phone_mode: bool,
-    show_phone: bool,
+    connection: Connection,
+    listen_error: Option<String>,
     lan_ip: Option<Ipv4Addr>,
     lan_at: Option<Instant>,
     phone_ok: Option<bool>,
@@ -71,22 +80,20 @@ pub struct TcpShowApp {
     qr_key: String,
     qr: Option<egui::TextureHandle>,
     sys_proxy: bool,
-    sys_service: String,
+    sys_settings: Arc<parking_lot::Mutex<sysproxy::SystemProxy>>,
+    sys_worker: Option<std::thread::JoinHandle<()>>,
+    stop_after_restore: bool,
     sys_busy: bool,
     cert_busy: bool,
     cert_trusted: Option<bool>,
     selected: Option<u64>,
     detail: Option<Detail>,
-    tab: Tab,
+    inspector: Inspector,
+    scroll_selected: bool,
     follow: bool,
-    wrap_body: bool,
     split: f32,
     summaries: Vec<Summary>,
     seen_gen: u64,
-    req_head: String,
-    req_body: String,
-    resp_head: String,
-    resp_body: String,
     popup: Option<Popup>,
     toast: Option<Toast>,
     events: Receiver<Event>,
@@ -112,9 +119,14 @@ impl TcpShowApp {
             port: "8888".into(),
             filter: String::new(),
             applied_filter: String::new(),
+            filter_error: None,
+            composer: Composer::default(),
+            library: Library::default(),
+            exporting: false,
             recording: true,
             phone_mode: false,
-            show_phone: false,
+            connection: Connection::default(),
+            listen_error: None,
             lan_ip: None,
             lan_at: None,
             phone_ok: None,
@@ -124,22 +136,20 @@ impl TcpShowApp {
             qr_key: String::new(),
             qr: None,
             sys_proxy: false,
-            sys_service: String::new(),
+            sys_settings: Default::default(),
+            sys_worker: None,
+            stop_after_restore: false,
             sys_busy: false,
             cert_busy: false,
             cert_trusted: None,
             selected: None,
             detail: None,
-            tab: Tab::Response,
+            inspector: Inspector::default(),
+            scroll_selected: false,
             follow: true,
-            wrap_body: true,
             split: 0.56,
             summaries: Vec::new(),
             seen_gen: 0,
-            req_head: String::new(),
-            req_body: String::new(),
-            resp_head: String::new(),
-            resp_body: String::new(),
             popup: ca_error.map(|body| Popup {
                 title: "证书还没准备好".into(),
                 body,
@@ -166,31 +176,30 @@ impl TcpShowApp {
     }
 
     fn start_proxy(&mut self) {
+        let Ok(port @ 1..=65535) = self.port.trim().parse::<u16>() else {
+            self.listen_error = Some("请输入 1 到 65535 之间的端口。".into());
+            return;
+        };
+        self.start_on_port(port);
+    }
+
+    fn start_on_port(&mut self, port: u16) {
         if self.proxy_running() {
             return;
         }
-        let port: u16 = match self.port.trim().parse() {
-            Ok(port) if port > 0 => port,
-            _ => {
-                self.popup = Some(Popup {
-                    title: "端口无效".into(),
-                    body: "请填写 1 到 65535 之间的端口。".into(),
-                });
-                return;
-            }
-        };
         match ProxyHandle::start(
             &self.bind_spec(port),
             self.ca.clone(),
             Arc::clone(&self.store),
         ) {
-            Ok(proxy) => self.proxy = Some(proxy),
-            Err(err) => {
-                self.popup = Some(Popup {
-                    title: "代理没有启动".into(),
-                    body: friendly_bind(err),
-                });
+            Ok(proxy) => {
+                if let Ok(addr) = proxy.addr().parse::<SocketAddr>() {
+                    self.port = addr.port().to_string();
+                }
+                self.proxy = Some(proxy);
+                self.listen_error = None;
             }
+            Err(err) => self.listen_error = Some(friendly_bind(err)),
         }
     }
 
@@ -211,33 +220,32 @@ impl TcpShowApp {
     }
 
     fn set_phone_mode(&mut self, on: bool) {
-        if self.phone_mode == on {
+        if self.sys_busy || (self.phone_mode == on && self.proxy_running()) {
             return;
         }
+        let running = self.proxy_running();
+        let previous = self.phone_mode;
         self.phone_mode = on;
-        self.show_phone = on;
+        self.connection.peer = None;
         self.lan_at = None;
         self.phone_ok = None;
         self.phone_check = None;
         self.phone_checked_at = None;
         self.phone_gen = self.phone_gen.wrapping_add(1);
-        if self.proxy.is_none() {
-            return;
-        }
         if let Some(mut proxy) = self.proxy.take() {
             proxy.stop();
         }
         self.start_proxy();
         if !self.proxy_running() {
-            self.phone_mode = !on;
-            self.show_phone = false;
-            self.start_proxy();
-            if self.proxy_running() {
-                self.popup = Some(Popup {
-                    title: "手机抓包没有打开".into(),
-                    body: "监听局域网失败，已经回到只抓本机。".into(),
-                });
+            let failure = self.listen_error.take();
+            self.phone_mode = false;
+            if running && !previous {
+                self.start_proxy();
             }
+            if !self.proxy_running() && self.sys_proxy {
+                self.apply_sys_proxy(false);
+            }
+            self.listen_error = failure;
         }
     }
 
@@ -249,7 +257,25 @@ impl TcpShowApp {
         if !stale {
             return;
         }
-        self.lan_ip = crate::lan::preferred_ipv4();
+        self.connection.interfaces = crate::lan::interfaces();
+        self.connection.interface = self
+            .connection
+            .interface
+            .filter(|ip| self.connection.interfaces.iter().any(|addr| addr.ip == *ip));
+        let next = self
+            .connection
+            .interface
+            .or_else(crate::lan::preferred_ipv4);
+        if self.lan_ip != next {
+            self.connection.peer = None;
+            self.phone_ok = None;
+            self.phone_check = None;
+            self.phone_gen = self.phone_gen.wrapping_add(1);
+            if let Some(proxy) = &self.proxy {
+                proxy.reset_phone_peers();
+            }
+        }
+        self.lan_ip = next;
         self.lan_at = Some(Instant::now());
     }
 
@@ -303,18 +329,28 @@ impl TcpShowApp {
     }
 
     fn stop_proxy(&mut self) {
+        if self.sys_busy {
+            return;
+        }
         if self.sys_proxy {
+            self.stop_after_restore = true;
             self.apply_sys_proxy(false);
+            return;
         }
         if let Some(mut proxy) = self.proxy.take() {
             proxy.stop();
         }
+        self.phone_mode = false;
+        self.connection.peer = None;
+        self.phone_ok = None;
     }
 
     fn spawn_cert_check(&self) {
         let tx = self.tx.clone();
+        let cert = self.ca.as_ref().map(|ca| ca.cert_path());
         std::thread::spawn(move || {
-            let _ = tx.send(Event::CertCheck(sysproxy::cert_trusted()));
+            let trusted = cert.is_some_and(|path| sysproxy::cert_trusted(&path));
+            let _ = tx.send(Event::CertCheck(trusted));
         });
     }
 
@@ -329,12 +365,8 @@ impl TcpShowApp {
             });
             return;
         };
-        if self.cert_trusted == Some(true) {
-            self.on_cert_ready(ca.cert_path().display().to_string());
-            return;
-        }
         self.cert_busy = true;
-        let path = ca.cert_path().display().to_string();
+        let path = ca.cert_path();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -345,13 +377,11 @@ impl TcpShowApp {
 
     fn on_cert_ready(&mut self, path: String) {
         self.cert_trusted = Some(true);
-        if !self.sys_proxy && self.proxy_running() {
-            self.apply_sys_proxy(true);
-        }
+
         self.popup = Some(Popup {
             title: "证书已就绪".into(),
             body: format!(
-                "TcpShow CA 已设为系统信任的根证书。\n\n请完全退出并重新打开浏览器，再访问 https 网站。\n\nFirefox 不使用系统钥匙串，需要在 Firefox 里单独导入这个文件：\n{path}"
+                "TcpShow CA 已设为系统信任的根证书。\n\n在「设备连接 → 本机」启用系统代理，再用浏览器访问 HTTPS 网站。\n\n需要单独配置信任的应用可以导入此文件：\n{path}"
             ),
         });
     }
@@ -369,34 +399,48 @@ impl TcpShowApp {
         }
         self.sys_busy = true;
         let tx = self.tx.clone();
-        if enable {
-            let port = self
-                .listen_addr()
-                .rsplit_once(':')
-                .map(|(_, port)| port.to_string())
-                .unwrap_or_else(|| self.port.trim().to_string());
-            std::thread::spawn(move || {
-                let result = sysproxy::set("127.0.0.1", &port).map(|service| SysChange {
-                    enabled: true,
-                    service,
-                });
-                let _ = tx.send(Event::SysProxy(result));
+        let settings = Arc::clone(&self.sys_settings);
+        let port = self.current_port().to_string();
+        self.sys_worker = Some(std::thread::spawn(move || {
+            let mut settings = settings.lock();
+            let result = if enable {
+                settings.enable("127.0.0.1", &port)
+            } else {
+                settings.disable()
+            };
+            let _ = tx.send(Event::SysProxy {
+                active: settings.is_active(),
+                result,
             });
-        } else {
-            let service = self.sys_service.clone();
-            std::thread::spawn(move || {
-                let result = sysproxy::clear(&service).map(|()| SysChange {
-                    enabled: false,
-                    service,
-                });
-                let _ = tx.send(Event::SysProxy(result));
-            });
-        }
+        }));
     }
 
     fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Exported(result) => {
+                    self.exporting = false;
+                    match result {
+                        Ok((written, requested, path)) => {
+                            let skipped = requested - written;
+                            let suffix = if skipped == 0 {
+                                String::new()
+                            } else {
+                                format!("（{skipped} 条记录已移除）")
+                            };
+                            self.popup = Some(Popup {
+                                title: "HAR 已导出".into(),
+                                body: format!("{written} 条会话{suffix}\n{}", path.display()),
+                            });
+                        }
+                        Err(err) => {
+                            self.popup = Some(Popup {
+                                title: "HAR 导出失败".into(),
+                                body: err,
+                            })
+                        }
+                    }
+                }
                 Event::CertCheck(trusted) => self.cert_trusted = Some(trusted),
                 Event::CertInstalled(result) => {
                     self.cert_busy = false;
@@ -422,21 +466,21 @@ impl TcpShowApp {
                         self.phone_ok = Some(ok);
                     }
                 }
-                Event::SysProxy(result) => {
+                Event::SysProxy { active, result } => {
                     self.sys_busy = false;
-                    match result {
-                        Ok(change) => {
-                            self.sys_proxy = change.enabled;
-                            if change.enabled {
-                                self.sys_service = change.service;
-                            }
-                        }
-                        Err(err) => {
-                            self.popup = Some(Popup {
-                                title: "系统代理没有改成功".into(),
-                                body: err,
-                            });
-                        }
+                    self.sys_proxy = active;
+                    if let Some(worker) = self.sys_worker.take() {
+                        let _ = worker.join();
+                    }
+                    if self.stop_after_restore && !active {
+                        self.stop_proxy();
+                    }
+                    self.stop_after_restore = false;
+                    if let Err(err) = result {
+                        self.popup = Some(Popup {
+                            title: "系统代理设置未完成".into(),
+                            body: err,
+                        });
                     }
                 }
             }
@@ -449,7 +493,10 @@ impl TcpShowApp {
             return;
         }
         self.seen_gen = generation;
-        self.applied_filter = self.filter.clone();
+        if self.applied_filter != self.filter {
+            self.applied_filter = self.filter.clone();
+            self.filter_error = crate::filter::Query::parse(&self.filter).err();
+        }
         self.summaries = self.store.filtered(&self.filter);
         let fingerprint = self.selected.and_then(|id| {
             self.summaries
@@ -457,6 +504,9 @@ impl TcpShowApp {
                 .find(|summary| summary.id == id)
                 .map(|summary| summary.updated)
         });
+        if fingerprint.is_none() {
+            self.selected = self.summaries.first().map(|row| row.id);
+        }
         let current = self
             .detail
             .as_ref()
@@ -474,10 +524,6 @@ impl TcpShowApp {
     fn load_detail(&mut self) {
         let Some(id) = self.selected else {
             self.detail = None;
-            self.req_head.clear();
-            self.req_body.clear();
-            self.resp_head.clear();
-            self.resp_body.clear();
             return;
         };
         let Some(detail) = self.store.detail(id) else {
@@ -485,10 +531,6 @@ impl TcpShowApp {
             self.detail = None;
             return;
         };
-        self.req_head = detail.req_head.clone();
-        self.req_body = detail.req_body.clone();
-        self.resp_head = detail.resp_head.clone();
-        self.resp_body = detail.resp_body.clone();
         self.detail = Some(detail);
     }
 
@@ -496,60 +538,95 @@ impl TcpShowApp {
         if self.summaries.is_empty() {
             return;
         }
-        let current = self
+        let last = self.summaries.len() - 1;
+        let next = self
             .selected
-            .and_then(|id| self.summaries.iter().position(|summary| summary.id == id))
-            .unwrap_or(0);
-        let next = (current as isize + delta).clamp(0, self.summaries.len() as isize - 1) as usize;
+            .and_then(|id| self.summaries.iter().position(|s| s.id == id))
+            .map(|i| (i as isize + delta).clamp(0, last as isize) as usize)
+            .unwrap_or(if delta > 0 { 0 } else { last });
         self.selected = Some(self.summaries[next].id);
+        self.scroll_selected = true;
         self.follow = false;
         self.load_detail();
     }
 
     fn copy_curl(&mut self, ctx: &Context) {
-        let Some(detail) = &self.detail else {
-            self.toast("请先选择一条请求");
-            return;
-        };
-        ctx.copy_text(detail.curl.clone());
-        self.toast("已复制 cURL");
+        match self
+            .selected
+            .and_then(|id| self.store.inspect(id, |s| s.curl()))
+        {
+            Some(Ok(command)) => {
+                ctx.copy_text(command);
+                self.toast("已复制 cURL");
+            }
+            Some(Err(err)) => self.toast(err),
+            None => self.toast("请先选择一条请求"),
+        }
     }
 
-    fn copy_url(&mut self, ctx: &Context) {
-        let Some(detail) = &self.detail else {
-            self.toast("请先选择一条请求");
-            return;
-        };
-        ctx.copy_text(detail.url.clone());
-        self.toast("已复制 URL");
+    fn edit_capture(&mut self, id: u64) {
+        match self.store.inspect(id, Draft::from_session) {
+            Some(Ok(draft)) => {
+                self.connection.open = false;
+                self.library.detach();
+                self.composer.load(draft);
+                self.toast("已载入请求，Cookie、Authorization 等常见凭据头需手动填写");
+            }
+            Some(Err(err)) => {
+                self.popup = Some(Popup {
+                    title: "无法载入请求".into(),
+                    body: err,
+                })
+            }
+            None => self.toast("这条记录已移除"),
+        }
     }
 
-    fn copy_body(&mut self, ctx: &Context) {
-        let Some(detail) = &self.detail else {
-            self.toast("请先选择一条请求");
-            return;
-        };
-        let text = if self.tab == Tab::Request {
-            detail.req_body_full.clone()
-        } else {
-            detail.resp_body_full.clone()
-        };
-        if text.is_empty() {
-            self.toast("这条没有正文");
+    fn export_filtered(&mut self) {
+        if self.exporting {
             return;
         }
-        ctx.copy_text(text);
-        self.toast("已复制正文");
+        self.sync_view();
+        let ids: Vec<_> = self.summaries.iter().map(|s| s.id).collect();
+        if ids.is_empty() {
+            self.toast("当前没有可导出的会话");
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出当前筛选的会话（仅元数据）")
+            .add_filter("HTTP Archive", &["har"])
+            .set_file_name("TcpShow.har")
+            .save_file()
+        else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        self.exporting = true;
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<_> {
+                use std::io::{BufWriter, Write};
+                let folder = path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("保存位置无效"))?;
+                let mut file = tempfile::NamedTempFile::new_in(folder)?;
+                let mut writer = BufWriter::new(file.as_file_mut());
+                let count = crate::har::write(&store, &ids, &mut writer)?;
+                anyhow::ensure!(count > 0, "所选会话已移除，本次没有可导出的记录。");
+                writer.flush()?;
+                drop(writer);
+                file.as_file().sync_all()?;
+                file.persist(&path)?;
+                Ok((count, ids.len(), path))
+            })();
+            let _ = tx.send(Event::Exported(result.map_err(|err| err.to_string())));
+        });
     }
 
     fn clear_sessions(&mut self) {
         self.store.clear();
         self.selected = None;
         self.detail = None;
-        self.req_head.clear();
-        self.req_body.clear();
-        self.resp_head.clear();
-        self.resp_body.clear();
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -559,33 +636,25 @@ impl TcpShowApp {
         });
     }
 
-    fn text_focused(ctx: &Context) -> bool {
-        ctx.memory(|memory| {
-            [
-                "filter",
-                "port",
-                "req_head",
-                "req_body",
-                "resp_head",
-                "resp_body",
-            ]
-            .iter()
-            .any(|id| memory.has_focus(Id::new(*id)))
-        })
-    }
-
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self) -> bool {
         if self.shutdown_done {
-            return;
+            return true;
+        }
+        if let Some(worker) = self.sys_worker.take() {
+            let _ = worker.join();
+        }
+        if let Err(err) = self.sys_settings.lock().disable() {
+            self.popup = Some(Popup {
+                title: "恢复系统代理失败".into(),
+                body: format!("{err}\n请检查系统网络设置后再退出。"),
+            });
+            return false;
         }
         self.shutdown_done = true;
-        if self.sys_proxy || !self.sys_service.is_empty() {
-            let _ = sysproxy::clear(&self.sys_service);
-            self.sys_proxy = false;
-        }
         if let Some(mut proxy) = self.proxy.take() {
             proxy.stop();
         }
+        true
     }
 }
 
@@ -598,18 +667,28 @@ impl Drop for TcpShowApp {
 impl eframe::App for TcpShowApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.pump();
-        self.refresh_lan();
-        self.schedule_phone_check();
-        self.sync_view();
-        ctx.request_repaint_after(Duration::from_millis(if self.proxy_running() {
-            80
-        } else {
-            250
-        }));
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.shutdown();
+        if self.connection.open || self.phone_mode {
+            self.refresh_lan();
         }
-        if !Self::text_focused(ctx) {
+        self.schedule_phone_check();
+        if !self.composer.open && !self.connection.open {
+            self.sync_view();
+        }
+        ctx.request_repaint_after(Duration::from_millis(
+            if self.connection.open || self.composer.open {
+                250
+            } else {
+                100
+            },
+        ));
+        if ctx.input(|input| input.viewport().close_requested()) && !self.shutdown() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let capture_keys = !self.connection.open
+            && !self.composer.open
+            && !self.library.is_open()
+            && self.popup.is_none();
+        if capture_keys && !ctx.wants_keyboard_input() {
             if ctx.input(|input| input.key_pressed(Key::ArrowDown)) {
                 self.move_selection(1);
             }
@@ -617,179 +696,107 @@ impl eframe::App for TcpShowApp {
                 self.move_selection(-1);
             }
         }
-        if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::F)) {
-            ctx.memory_mut(|memory| memory.request_focus(Id::new("filter")));
+        if capture_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(Id::new("filter")));
         }
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("文件", |ui| {
-                    if ui.button("安装 CA 证书").clicked() {
-                        self.install_cert(ctx);
-                        ui.close_menu();
+        egui::TopBottomPanel::top("workspace_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    brand(ui);
+                    ui.add_space(18.0);
+                    let capture = !self.composer.open && !self.connection.open;
+                    if nav_button(ui, "会话列表", capture) {
+                        self.composer.open = false;
+                        self.connection.open = false;
+                        self.sync_view();
                     }
-                    if ui.button("复制为 cURL").clicked() {
-                        self.copy_curl(ctx);
-                        ui.close_menu();
+                    if nav_button(ui, "设备连接", self.connection.open && !self.composer.open) {
+                        self.connection.open = true;
+                        self.composer.open = false;
                     }
-                    ui.separator();
-                    if ui.button("清空记录").clicked() {
-                        self.clear_sessions();
-                        ui.close_menu();
+                    if nav_button(ui, "请求调试", self.composer.open) {
+                        self.connection.open = false;
+                        self.composer.open = true;
                     }
-                });
-                ui.menu_button("帮助", |ui| {
-                    if ui.button("关于 TcpShow").clicked() {
-                        self.popup = Some(Popup {
-                            title: "关于 TcpShow".into(),
-                            body: "简单的 HTTP/HTTPS 抓包软件。\n默认代理端口 8888。\n\n只抓你自己授权的流量。".into(),
-                        });
-                        ui.close_menu();
-                    }
-                });
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("端口");
-                ui.add_enabled(
-                    !self.proxy_running(),
-                    TextEdit::singleline(&mut self.port)
-                        .desired_width(64.0)
-                        .hint_text("8888")
-                        .id(Id::new("port")),
-                );
-                if self.proxy_running() {
-                    if ui.add(Button::new("停止").fill(Color32::from_rgb(0xA3, 0x3B, 0x32))).clicked() {
-                        self.stop_proxy();
-                    }
-                } else if ui.add(Button::new("启动").fill(ORANGE)).clicked() {
-                    self.start_proxy();
-                }
-                if ui.checkbox(&mut self.recording, "录制").on_hover_text("暂停后仍然转发，只是不再记入列表").changed() {
-                    self.store.set_recording(self.recording);
-                }
-                let mut phone = self.phone_mode;
-                if ui
-                    .checkbox(&mut phone, "手机抓包")
-                    .on_hover_text("同一 Wi-Fi 下的手机可以连过来。代理会监听所有网卡。")
-                    .changed()
-                {
-                    self.set_phone_mode(phone);
-                }
-                ui.add_enabled_ui(!self.sys_busy, |ui| {
-                    let mut want = self.sys_proxy;
-                    if ui.checkbox(&mut want, "系统代理").on_hover_text("让 macOS 的网页和安全网页流量走这个代理").changed() {
-                        self.apply_sys_proxy(want);
-                    }
-                });
-                if ui.button("清空").clicked() {
-                    self.clear_sessions();
-                }
-                if ui.button(if self.cert_busy { "正在安装…" } else { "安装证书" }).clicked() && !self.cert_busy {
-                    self.install_cert(ctx);
-                }
-                if ui.button("复制 cURL").clicked() {
-                    self.copy_curl(ctx);
-                }
-                ui.checkbox(&mut self.follow, "跟随最新").on_hover_text("新请求到来时列表滚到底部");
-            });
-            ui.add_space(2.0);
-            ui.add(
-                TextEdit::singleline(&mut self.filter)
-                    .hint_text("过滤 method / host / path / 状态    ⌘F")
-                    .desired_width(f32::INFINITY)
-                    .id(Id::new("filter")),
-            );
-            if self.phone_mode {
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ip) = self.lan_ip {
-                        let url = guide::phone_url(ip, self.current_port());
-                        ui.colored_label(ORANGE, &url);
-                        if ui.button("复制链接").clicked() {
-                            ctx.copy_text(url);
-                            self.toast("已复制链接");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("请求收藏").clicked() {
+                            self.library.browse();
                         }
-                        match self.phone_ok {
-                            Some(true) => {
-                                ui.colored_label(GREEN, "本机可打开");
-                            }
-                            Some(false) => {
-                                ui.colored_label(RED, "本机打不开");
-                            }
-                            None => {
-                                ui.label("正在确认…");
-                            }
-                        }
+                    });
+                })
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(if self.proxy_running() { ACCENT } else { AMBER }, "●");
+                    ui.label(if self.proxy_running() {
+                        self.status_listen()
                     } else {
-                        ui.colored_label(AMBER, "没有找到 Wi-Fi 地址");
+                        "代理已停止".into()
+                    });
+                    ui.separator();
+                    ui.weak(if self.recording {
+                        "录制已开启"
+                    } else {
+                        "录制已暂停"
+                    });
+                    if self.sys_proxy {
+                        ui.weak("系统代理已开启");
                     }
-                    if crate::lan::has_virtual_adapter() {
-                        ui.label("已避开虚拟网卡");
+                    if self.exporting {
+                        ui.spinner();
+                        ui.weak("正在导出 HAR");
                     }
-                    if self.show_phone {
-                        if ui.button("返回请求").clicked() {
-                            self.show_phone = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(toast) = &self.toast {
+                            if Instant::now() < toast.until {
+                                ui.colored_label(ACCENT, &toast.text);
+                            }
                         }
-                    } else if ui.button("连接说明").clicked() {
-                        self.show_phone = true;
-                    }
-                });
-            }
-            ui.add_space(4.0);
-        });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let (color, state) = if self.proxy_running() {
-                    (GREEN, self.status_listen())
-                } else {
-                    (RED, "已停止".to_string())
-                };
-                ui.colored_label(color, "●");
-                ui.add(Label::new(state).selectable(true));
-                ui.label("·");
-                ui.label(if self.store.recording() {
-                    "录制中"
-                } else {
-                    "已暂停"
-                });
-                ui.label("·");
-                ui.colored_label(
-                    match self.cert_trusted {
-                        Some(true) => GREEN,
-                        Some(false) => AMBER,
-                        None => Color32::GRAY,
-                    },
-                    match self.cert_trusted {
-                        Some(true) => "证书已信任",
-                        Some(false) => "证书未信任",
-                        None => "正在检查证书",
-                    },
-                );
-                ui.label("·");
-                ui.label(format!("{} 条", self.store.len()));
-                if self.sys_proxy {
-                    ui.label("·");
-                    ui.colored_label(GREEN, "系统代理已开");
-                }
-                if self.cert_busy || self.sys_busy {
-                    ui.label("·");
-                    ui.label("正在等待系统…");
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(toast) = &self.toast {
-                        if Instant::now() < toast.until {
-                            ui.colored_label(ORANGE, &toast.text);
-                        }
-                    }
-                });
+                    });
+                })
             });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.split_view(ui, ctx);
-        });
-
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
+            )
+            .show(ctx, |ui| {
+                if self.composer.open {
+                    match self.composer.panel(ui) {
+                        Some(ComposerAction::New) => {
+                            self.library.detach();
+                            self.composer.load(Draft::default());
+                        }
+                        Some(ComposerAction::Save) => self.library.prompt_save(),
+                        Some(ComposerAction::Library) => self.library.browse(),
+                        None => {}
+                    }
+                } else if self.connection.open {
+                    self.connection_panel(ui);
+                } else {
+                    self.capture_toolbar(ui);
+                    self.split_view(ui, ctx);
+                }
+            });
+        if let Some(message) = self.library.show(ctx, &mut self.composer) {
+            self.toast(message);
+        }
+        if self.composer.open {
+            self.connection.open = false;
+        }
         if let Some(popup) = self.popup.clone() {
             let mut close = false;
             egui::Window::new(&popup.title)
@@ -801,7 +808,7 @@ impl eframe::App for TcpShowApp {
                     ui.set_min_width(420.0);
                     ui.label(popup.body);
                     ui.add_space(10.0);
-                    if ui.button("好").clicked() {
+                    if ui.button("关闭").clicked() {
                         close = true;
                     }
                 });
@@ -813,16 +820,100 @@ impl eframe::App for TcpShowApp {
 }
 
 impl TcpShowApp {
+    fn capture_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("会话列表");
+            ui.weak(if self.filter.trim().is_empty() {
+                format!("{} 条", self.summaries.len())
+            } else {
+                format!("{} / {} 条", self.summaries.len(), self.store.len())
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("更多", |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.exporting && !self.summaries.is_empty(),
+                            Button::new("导出当前结果为 HAR…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.export_filtered();
+                    }
+                    if ui.button("清空全部会话").clicked() {
+                        self.clear_sessions();
+                        ui.close_menu();
+                    }
+                });
+                if ui
+                    .button(if self.recording {
+                        "暂停录制"
+                    } else {
+                        "继续录制"
+                    })
+                    .clicked()
+                {
+                    self.recording = !self.recording;
+                    self.store.set_recording(self.recording);
+                }
+                ui.checkbox(&mut self.follow, "跟随最新");
+            });
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 182.0).max(120.0);
+            let changed = ui
+                .add(
+                    TextEdit::singleline(&mut self.filter)
+                        .id(Id::new("filter"))
+                        .hint_text("搜索主机、路径或状态码    ⌘F")
+                        .desired_width(width),
+                )
+                .changed();
+            if changed {
+                self.sync_view();
+            }
+            ui.menu_button("筛选条件", |ui| {
+                ui.weak("空格组合条件，减号排除");
+                for (name, example) in [
+                    ("POST 请求", "method:POST"),
+                    ("客户端错误 · 4xx", "status:4xx"),
+                    ("服务端错误 · 5xx", "status:5xx"),
+                    ("传输失败", "error:true"),
+                    ("JSON 响应", "type:json"),
+                ] {
+                    if ui.button(name).on_hover_text(example).clicked() {
+                        self.filter = example.to_owned();
+                        self.sync_view();
+                        ui.close_menu();
+                    }
+                }
+            });
+            if ui
+                .add_enabled(!self.filter.is_empty(), Button::new("重置"))
+                .clicked()
+            {
+                self.filter.clear();
+                self.sync_view();
+            }
+        });
+        if let Some(err) = &self.filter_error {
+            ui.colored_label(AMBER, err);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+    }
+
     fn split_view(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         let available = ui.available_size();
-        let gap = 6.0;
+        let gap = 12.0;
         let left = (available.x * self.split).clamp(360.0, (available.x - 340.0).max(360.0));
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 Vec2::new(left, available.y),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.set_min_size(Vec2::new(left, available.y));
+                    ui.set_width(left);
                     self.request_table(ui);
                 },
             );
@@ -844,7 +935,7 @@ impl TcpShowApp {
                 Vec2::new(right, available.y),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.set_min_size(Vec2::new(right, available.y));
+                    ui.set_width(right);
                     self.detail_panel(ui, ctx);
                 },
             );
@@ -864,15 +955,14 @@ impl TcpShowApp {
                     .size(16.0),
                 );
                 ui.add_space(6.0);
-                ui.label(if self.filter.trim().is_empty() {
-                    if self.phone_mode {
-                        "按右侧说明连上手机后，请求会出现在这里。"
-                    } else {
-                        "打开系统代理，或勾选「手机抓包」。"
+                if self.filter.trim().is_empty() {
+                    if ui.button("连接设备").clicked() {
+                        self.connection.open = true;
                     }
-                } else {
-                    "换个关键词，或清空过滤框。"
-                });
+                } else if ui.button("清除筛选").clicked() {
+                    self.filter.clear();
+                    self.sync_view();
+                }
             });
             return;
         }
@@ -880,28 +970,58 @@ impl TcpShowApp {
         let rows = std::mem::take(&mut self.summaries);
         let mut clicked = None;
         let mut context_id = None;
+        let mut edit_id = None;
         let selected = self.selected;
-        TableBuilder::new(ui)
+        let width = ui.available_width();
+        let show_id = width >= 560.0;
+        let show_size = width >= 650.0;
+        let show_type = width >= 830.0;
+        let columns = [
+            ("#", Column::exact(40.0), show_id),
+            ("方法", Column::exact(55.0), true),
+            ("状态", Column::exact(40.0), true),
+            (
+                "主机",
+                Column::initial((width * 0.23).clamp(85.0, 200.0))
+                    .clip(true)
+                    .resizable(true),
+                true,
+            ),
+            ("路径", Column::remainder().clip(true), true),
+            (
+                "类型",
+                Column::initial(96.0).clip(true).resizable(true),
+                show_type,
+            ),
+            ("大小", Column::exact(60.0), show_size),
+            ("耗时", Column::exact(60.0), true),
+        ];
+        let mut table = TableBuilder::new(ui)
+            .id_salt(("requests", show_id, show_size, show_type))
             .striped(true)
             .resizable(true)
             .stick_to_bottom(self.follow)
             .sense(Sense::click())
-            .min_scrolled_height(height)
-            .max_scroll_height(height)
-            .column(Column::exact(52.0))
-            .column(Column::exact(68.0))
-            .column(Column::exact(56.0))
-            .column(Column::initial(190.0).clip(true).resizable(true))
-            .column(Column::remainder().clip(true))
-            .column(Column::initial(120.0).clip(true).resizable(true))
-            .column(Column::exact(72.0))
-            .column(Column::exact(72.0))
+            .min_scrolled_height((height - 28.0).max(0.0))
+            .max_scroll_height((height - 28.0).max(0.0));
+        if std::mem::take(&mut self.scroll_selected) {
+            if let Some(index) = rows.iter().position(|row| Some(row.id) == selected) {
+                table = table.scroll_to_row(index, None);
+            }
+        }
+        for &(_, column, visible) in &columns {
+            if visible {
+                table = table.column(column);
+            }
+        }
+        table
             .header(24.0, |mut header| {
-                for name in ["#", "方法", "状态", "主机", "路径", "类型", "大小", "耗时"]
-                {
-                    header.col(|ui| {
-                        ui.strong(name);
-                    });
+                for &(name, _, visible) in &columns {
+                    if visible {
+                        header.col(|ui| {
+                            ui.strong(name);
+                        });
+                    }
                 }
             })
             .body(|body| {
@@ -909,9 +1029,11 @@ impl TcpShowApp {
                     let summary = &rows[row.index()];
                     let is_selected = selected == Some(summary.id);
                     row.set_selected(is_selected);
-                    row.col(|ui| {
-                        ui.monospace(summary.id.to_string());
-                    });
+                    if show_id {
+                        row.col(|ui| {
+                            ui.monospace(summary.id.to_string());
+                        });
+                    }
                     row.col(|ui| {
                         ui.label(
                             RichText::new(&summary.method)
@@ -929,19 +1051,23 @@ impl TcpShowApp {
                         );
                     });
                     row.col(|ui| {
-                        ui.label(&summary.host);
+                        ui.label(&summary.host).on_hover_text(&summary.host);
                     });
                     row.col(|ui| {
-                        ui.label(&summary.path);
+                        ui.label(&summary.path).on_hover_text(&summary.path);
                     });
-                    row.col(|ui| {
-                        ui.label(
-                            RichText::new(&summary.content_type).color(Color32::from_gray(180)),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.monospace(format_bytes(summary.resp_size));
-                    });
+                    if show_type {
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(&summary.content_type).color(Color32::from_gray(180)),
+                            );
+                        });
+                    }
+                    if show_size {
+                        row.col(|ui| {
+                            ui.monospace(format_bytes(summary.resp_size));
+                        });
+                    }
                     row.col(|ui| {
                         ui.monospace(format_duration(summary.duration));
                     });
@@ -949,6 +1075,10 @@ impl TcpShowApp {
                         clicked = Some(summary.id);
                     }
                     row.response().context_menu(|ui| {
+                        if ui.button("编辑并发送…").clicked() {
+                            edit_id = Some(summary.id);
+                            ui.close_menu();
+                        }
                         if ui.button("查看这条").clicked() {
                             context_id = Some(summary.id);
                             ui.close_menu();
@@ -957,224 +1087,30 @@ impl TcpShowApp {
                 });
             });
         self.summaries = rows;
+        if let Some(id) = edit_id {
+            self.edit_capture(id);
+        }
         if let Some(id) = clicked.or(context_id) {
             self.selected = Some(id);
             self.follow = false;
-            self.show_phone = false;
+            self.connection.open = false;
             self.load_detail();
         }
     }
 
     fn detail_panel(&mut self, ui: &mut egui::Ui, ctx: &Context) {
-        if self.phone_mode && self.show_phone {
-            self.phone_guide(ui, ctx);
-            return;
-        }
-        let Some(detail) = self.detail.clone() else {
-            self.empty_detail(ui);
+        let Some(detail) = self.detail.as_ref() else {
+            ui.add_space(24.0);
+            ui.heading("请求详情");
+            ui.weak("选中一条会话，查看请求、响应和耗时。");
             return;
         };
-        ui.add(
-            Label::new(
-                RichText::new(&detail.title)
-                    .monospace()
-                    .size(14.0)
-                    .color(Color32::WHITE),
-            )
-            .wrap_mode(TextWrapMode::Wrap),
-        );
-        ui.label(RichText::new(&detail.meta).color(Color32::from_gray(180)));
-        if !detail.error.is_empty() {
-            ui.colored_label(RED, &detail.error);
+        let id = detail.id;
+        match self.inspector.show(ui, detail) {
+            Some(InspectorAction::EditRequest) => self.edit_capture(id),
+            Some(InspectorAction::CopyCurl) => self.copy_curl(ctx),
+            None => {}
         }
-        let truncated = match self.tab {
-            Tab::Request => detail.req_truncated || detail.req_clipped,
-            Tab::Response => detail.resp_truncated || detail.resp_clipped,
-        };
-        if truncated {
-            ui.colored_label(AMBER, "正文很长，界面只保留前面一段。转发本身没有被截断。");
-        }
-        ui.horizontal(|ui| {
-            if ui.button("复制 URL").clicked() {
-                self.copy_url(ctx);
-            }
-            if ui.button("复制 cURL").clicked() {
-                self.copy_curl(ctx);
-            }
-            if ui.button("复制正文").clicked() {
-                self.copy_body(ctx);
-            }
-            ui.separator();
-            if ui
-                .selectable_label(self.tab == Tab::Request, "请求")
-                .clicked()
-            {
-                self.tab = Tab::Request;
-            }
-            if ui
-                .selectable_label(self.tab == Tab::Response, "响应")
-                .clicked()
-            {
-                self.tab = Tab::Response;
-            }
-            ui.checkbox(&mut self.wrap_body, "换行");
-        });
-        let wrap_body = self.wrap_body;
-        let (head_id, body_id, head, body) = match self.tab {
-            Tab::Request => (
-                "req_head",
-                "req_body",
-                &mut self.req_head,
-                &mut self.req_body,
-            ),
-            Tab::Response => (
-                "resp_head",
-                "resp_body",
-                &mut self.resp_head,
-                &mut self.resp_body,
-            ),
-        };
-        let head_rows = lines(head, 4, 14);
-        let body_rows = lines(body, 10, 40);
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add(
-                    TextEdit::multiline(head)
-                        .font(TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(head_rows)
-                        .code_editor()
-                        .id(Id::new(head_id)),
-                );
-                ui.add_space(6.0);
-                let mut editor = TextEdit::multiline(body)
-                    .font(TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(body_rows)
-                    .id(Id::new(body_id));
-                if !wrap_body {
-                    editor = editor.code_editor();
-                }
-                ui.add(editor);
-            });
-    }
-
-    fn empty_detail(&self, ui: &mut egui::Ui) {
-        ui.add_space(28.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("TcpShow").size(28.0).color(ORANGE).strong());
-            ui.add_space(8.0);
-            ui.label("本机 HTTP / HTTPS 抓包");
-        });
-        ui.add_space(16.0);
-        ui.label("开始抓 HTTPS：");
-        ui.label("1. 底部显示正在监听");
-        ui.label("2. 点「安装证书」，在系统弹窗里输入本机密码");
-        ui.label("3. 勾选「系统代理」，然后完全退出并重新打开浏览器");
-        ui.add_space(10.0);
-        ui.label("也可以只让某个程序走代理：");
-        ui.monospace("export http_proxy=http://127.0.0.1:8888");
-        ui.monospace("export https_proxy=http://127.0.0.1:8888");
-        ui.add_space(10.0);
-        ui.label("Firefox 不使用系统钥匙串，需要单独导入证书。");
-        ui.add_space(10.0);
-        ui.label("抓手机：勾选「手机抓包」。手机和电脑连同一个 Wi-Fi，扫二维码安装证书，再把 Wi-Fi 代理填成窗口里的地址。");
-        ui.label("上下方向键可以在列表里移动。点一条请求后，跟随最新会先停下来。");
-    }
-
-    fn phone_guide(&mut self, ui: &mut egui::Ui, ctx: &Context) {
-        let port = self.current_port();
-        let ip_text = self.lan_ip.map(|ip| ip.to_string());
-        let url = self.lan_ip.map(|ip| guide::phone_url(ip, port));
-        if let Some(url) = &url {
-            self.ensure_qr(ctx, url);
-        }
-        let qr = self.qr.clone();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("抓手机").size(22.0).color(ORANGE).strong());
-            ui.add_space(4.0);
-            ui.label("手机和电脑连同一个 Wi-Fi。用系统相机扫，不要用微信扫。");
-            ui.label("先打开安装页并装好证书，最后再改手机代理。");
-            ui.add_space(8.0);
-            match self.phone_ok {
-                Some(true) => {
-                    ui.colored_label(GREEN, "电脑自己能打开这个地址，手机也可以试。");
-                }
-                Some(false) => {
-                    ui.colored_label(RED, "电脑自己都打不开这个地址。先确认勾着「手机抓包」，并允许传入连接。");
-                }
-                None => {
-                    ui.label("正在确认电脑自己能不能打开这个地址…");
-                }
-            }
-            if crate::lan::has_virtual_adapter() {
-                ui.colored_label(AMBER, "检测到 Clash 一类虚拟网卡，二维码用的是 Wi-Fi 地址。");
-            }
-            ui.add_space(10.0);
-            match &ip_text {
-                Some(ip) => {
-                    ui.label("服务器");
-                    ui.label(RichText::new(ip).size(24.0).monospace().strong());
-                    ui.label("端口");
-                    ui.label(RichText::new(port.to_string()).size(24.0).monospace().strong());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("复制服务器").clicked() {
-                            ctx.copy_text(ip.clone());
-                            self.toast("已复制服务器地址");
-                        }
-                        if ui.button("复制端口").clicked() {
-                            ctx.copy_text(port.to_string());
-                            self.toast("已复制端口");
-                        }
-                        if let Some(url) = &url {
-                            if ui.button("复制链接").clicked() {
-                                ctx.copy_text(url.clone());
-                                self.toast("已复制链接");
-                            }
-                        }
-                    });
-                    if let Some(url) = &url {
-                        ui.label(RichText::new(url).monospace().color(Color32::from_gray(190)));
-                    }
-                    ui.add_space(8.0);
-                    if let Some(texture) = &qr {
-                        ui.add(egui::Image::from_texture(texture).fit_to_exact_size(Vec2::splat(220.0)));
-                    }
-                }
-                None => {
-                    ui.colored_label(AMBER, "没有找到 Wi-Fi 地址。先把电脑连上 Wi-Fi，再重新勾选「手机抓包」。");
-                }
-            }
-            ui.add_space(12.0);
-            ui.label("用系统相机扫二维码。先在手机上打开安装页，照页面做。如果 Mac 问是否允许传入连接，选允许。");
-            ui.add_space(8.0);
-            ui.label(RichText::new("iPhone").strong());
-            ui.label("1. 点「下载描述文件」。Safari 说「已下载描述文件」时，还没装上。");
-            ui.label("2. 设置 → 通用 → VPN 与设备管理（旧系统叫「描述文件」）→ TcpShow CA → 安装。");
-            ui.label("3. 设置 → 通用 → 关于本机 → 证书信任设置，打开 TcpShow CA。不打开的话，HTTPS 打不开。");
-            ui.label("4. 设置 → 无线局域网 → 当前网络右边的 ⓘ → 配置代理 → 手动。服务器和端口分开填，不要开「鉴定」。");
-            ui.label("5. 若开了 iCloud 专用代理，先关掉。然后把 Safari 划掉重开。");
-            ui.add_space(8.0);
-            ui.label(RichText::new("Android").strong());
-            ui.colored_label(AMBER, "下载完不要直接点那个文件。点了会提示安装不了。");
-            ui.label("1. 在安装页点「下载证书」，文件名是 TcpShow-CA.cer，先不要改 Wi-Fi 代理。");
-            ui.label("2. 到系统设置里找「加密与凭据」或「凭据存储」→ 安装证书 → 一定选「CA 证书」。");
-            ui.label("3. 不要选「VPN 和应用用户证书」。那个要私钥，这个根证书没有，所以会装失败。");
-            ui.label("4. 警告页点「仍然安装」，再去「下载」文件夹选 TcpShow-CA.cer。");
-            ui.label("5. 到「可信凭据 → 用户」里能看到 TcpShow CA，才算装上。");
-            ui.label("6. WLAN 里长按当前 Wi-Fi → 修改网络 → 高级选项 → 代理 → 手动。主机名填服务器，端口填端口。");
-            ui.label("7. 用 Chrome 打开网站。很多 App 不信任用户证书，Chrome 可以。");
-            ui.add_space(6.0);
-            ui.label("小米：设置 → 密码与安全 → 更多安全设置 → 加密与凭据 → CA 证书");
-            ui.label("华为：设置 → 安全 → 更多安全设置 → 加密和凭据 → 从存储设备安装");
-            ui.label("三星：设置 → 安全与隐私 → 其他安全设置 → 从设备存储安装 → CA 证书");
-            ui.label("OPPO：设置 → 密码与安全 → 系统安全 → 凭据存储 → CA 证书");
-            ui.label("vivo：设置 → 安全 → 更多安全设置 → 加密与凭据 → CA 证书");
-            ui.add_space(8.0);
-            ui.label(RichText::new("关掉「手机抓包」后，手机就连不过来了。").color(Color32::from_gray(170)));
-        });
     }
 
     fn ensure_qr(&mut self, ctx: &Context, url: &str) {
@@ -1189,10 +1125,6 @@ impl TcpShowApp {
     }
 }
 
-fn lines(text: &str, min: usize, max: usize) -> usize {
-    text.lines().count().clamp(min, max)
-}
-
 fn status_label(summary: &Summary) -> String {
     if summary.has_error && summary.status == 0 {
         "ERR".into()
@@ -1204,7 +1136,7 @@ fn status_label(summary: &Summary) -> String {
 }
 
 fn status_color(summary: &Summary) -> Color32 {
-    if summary.has_error && summary.status == 0 {
+    if summary.has_error {
         return RED;
     }
     match summary.status {
@@ -1230,7 +1162,7 @@ fn method_color(method: &str) -> Color32 {
 fn friendly_bind(err: anyhow::Error) -> String {
     let text = err.to_string();
     if text.contains("Address already in use") || text.contains("AddrInUse") {
-        format!("端口已被占用。\n\n{text}")
+        "端口已被占用。可以更换端口，或让 TcpShow 选择空闲端口。".into()
     } else {
         text
     }
@@ -1323,41 +1255,90 @@ fn qr_image(url: &str) -> Option<egui::ColorImage> {
     ))
 }
 
+fn brand(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 7, ACCENT);
+    let points = [
+        (4.0, 15.0),
+        (9.0, 15.0),
+        (12.0, 7.0),
+        (16.0, 21.0),
+        (19.0, 12.0),
+        (24.0, 12.0),
+    ];
+    for pair in points.windows(2) {
+        let at = |(x, y)| rect.min + egui::vec2(x, y);
+        p.line_segment([at(pair[0]), at(pair[1])], Stroke::new(2.0_f32, SURFACE));
+    }
+    ui.label(
+        RichText::new("TcpShow")
+            .strong()
+            .size(21.0)
+            .color(Color32::WHITE),
+    );
+}
+
+fn nav_button(ui: &mut egui::Ui, title: &str, selected: bool) -> bool {
+    ui.add(
+        Button::new(
+            RichText::new(title)
+                .color(if selected { ACCENT } else { MUTED })
+                .strong(),
+        )
+        .fill(if selected {
+            Color32::from_rgb(36, 63, 65)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(88.0, 32.0)),
+    )
+    .clicked()
+}
+
 fn apply_style(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(0x1C, 0x1C, 0x1E);
-    style.visuals.window_fill = Color32::from_rgb(0x24, 0x24, 0x28);
-    style.visuals.extreme_bg_color = Color32::from_rgb(0x12, 0x12, 0x14);
-    style.visuals.faint_bg_color = Color32::from_rgb(0x2A, 0x2A, 0x2E);
-    style.visuals.code_bg_color = Color32::from_rgb(0x12, 0x12, 0x14);
-    style.visuals.hyperlink_color = ORANGE;
-    style.visuals.selection.bg_fill = Color32::from_rgb(0x5C, 0x34, 0x18);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, ORANGE);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2C, 0x2C, 0x30);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x3A, 0x3A, 0x40);
-    style.visuals.widgets.active.bg_fill = ORANGE;
-    style.visuals.widgets.open.bg_fill = Color32::from_rgb(0x3A, 0x3A, 0x40);
-    style
-        .text_styles
-        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
-    style.text_styles.insert(
-        TextStyle::Button,
-        FontId::new(13.5, FontFamily::Proportional),
-    );
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(18, 25, 34);
+    v.window_fill = SURFACE;
+    v.extreme_bg_color = Color32::from_rgb(15, 21, 29);
+    v.faint_bg_color = Color32::from_rgb(24, 33, 44);
+    v.code_bg_color = v.extreme_bg_color;
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = Color32::from_rgb(39, 74, 73);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(216, 225, 232));
+    for (state, fill) in [
+        (&mut v.widgets.inactive, Color32::from_rgb(41, 53, 67)),
+        (&mut v.widgets.hovered, Color32::from_rgb(54, 71, 87)),
+        (&mut v.widgets.open, Color32::from_rgb(43, 66, 77)),
+        (&mut v.widgets.active, Color32::from_rgb(43, 80, 77)),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.corner_radius = CornerRadius::same(5);
+        state.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        state.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(228, 236, 244));
+    }
+    style.visuals = v;
+    for (kind, size) in [
+        (TextStyle::Body, 15.0),
+        (TextStyle::Button, 15.0),
+        (TextStyle::Small, 13.0),
+        (TextStyle::Heading, 23.0),
+    ] {
+        style
+            .text_styles
+            .insert(kind, FontId::new(size, FontFamily::Proportional));
+    }
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::new(12.5, FontFamily::Monospace),
+        FontId::new(13.5, FontFamily::Monospace),
     );
-    style.text_styles.insert(
-        TextStyle::Small,
-        FontId::new(12.0, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(18.0, FontFamily::Proportional),
-    );
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 4.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.interact_size.y = 27.0;
     ctx.set_style(style);
 }

@@ -1,7 +1,13 @@
 mod app;
 mod ca;
+mod composer;
+mod filter;
 mod guide;
+mod har;
+mod inspector;
 mod lan;
+mod library;
+mod phone;
 mod proxy;
 mod store;
 mod sysproxy;

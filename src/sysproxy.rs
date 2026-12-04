@@ -1,58 +1,101 @@
+use std::path::Path;
 use std::process::Command;
 
-const CA_NAME: &str = "TcpShow CA";
+const PROXY_PREFERENCES: &str = include_str!("proxy_preferences.js");
 
-pub fn set(host: &str, port: &str) -> Result<String, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("系统代理目前只支持 macOS".into());
-    }
-    let service = active_service()?;
-    let cmds = [
-        vec!["-setwebproxy", &service, host, port],
-        vec!["-setsecurewebproxy", &service, host, port],
-        vec!["-setwebproxystate", &service, "on"],
-        vec!["-setsecurewebproxystate", &service, "on"],
-    ];
-    for args in cmds {
-        run("networksetup", &args)?;
-    }
-    Ok(service)
+#[derive(Default)]
+pub struct SystemProxy {
+    lease: Option<serde_json::Value>,
 }
 
-pub fn clear(service: &str) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Ok(());
+impl SystemProxy {
+    pub fn is_active(&self) -> bool {
+        self.lease.is_some()
     }
-    let owned;
-    let service = if service.is_empty() {
-        owned = active_service()?;
-        owned.as_str()
-    } else {
-        service
-    };
-    run("networksetup", &["-setwebproxystate", service, "off"])?;
-    run("networksetup", &["-setsecurewebproxystate", service, "off"])?;
-    Ok(())
+
+    pub fn enable(&mut self, host: &str, port: &str) -> Result<(), String> {
+        if self.is_active() {
+            return Err("当前系统代理已由 TcpShow 接管".into());
+        }
+        if !cfg!(target_os = "macos") {
+            return Err("系统代理目前只支持 macOS".into());
+        }
+        let result = self.change(host, port);
+        if let Err(error) = result {
+            if self.is_active() {
+                self.disable()
+                    .map_err(|restore| format!("{error}；恢复失败：{restore}"))?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn disable(&mut self) -> Result<(), String> {
+        let Some(lease) = self.lease.as_ref() else {
+            return Ok(());
+        };
+        let host = lease["host"]
+            .as_str()
+            .ok_or("无法读取接管时的代理地址")?
+            .to_owned();
+        let port = lease["port"]
+            .as_u64()
+            .ok_or("无法读取接管时的代理端口")?
+            .to_string();
+        self.change(&host, &port)
+    }
+
+    fn change(&mut self, host: &str, port: &str) -> Result<(), String> {
+        let lease = serde_json::to_string(&self.lease).map_err(|e| e.to_string())?;
+        let output = Command::new("/usr/bin/osascript")
+            .args([
+                "-l",
+                "JavaScript",
+                "-e",
+                PROXY_PREFERENCES,
+                host,
+                port,
+                &lease,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("无法读取系统代理状态：{e}"))?;
+        let lease = response.get("lease").ok_or("系统未返回接管状态")?;
+        self.lease = (!lease.is_null()).then(|| lease.clone());
+        match response["error"].as_str() {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
 }
 
-pub fn trust_cert(path: &str) -> Result<(), String> {
+pub fn trust_cert(path: &Path) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("自动信任证书目前只支持 macOS，请手动导入证书".into());
     }
-    if cert_trusted() {
+    if cert_trusted(path) {
         return Ok(());
     }
-    let script = format!(
-        "do shell script \"security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {}\" with administrator privileges",
-        shell_quote(path)
-    );
-    let output = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
+    let script = r#"on run argv
+        set certificatePath to quoted form of (item 1 of argv)
+        do shell script "/usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain " & certificatePath with administrator privileges
+    end run"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .arg(path)
         .output()
         .map_err(|err| err.to_string())?;
     if output.status.success() {
-        return Ok(());
+        return if cert_trusted(path) {
+            Ok(())
+        } else {
+            Err("证书已导入，系统尚未信任当前 CA，请检查钥匙串中的信任设置".into())
+        };
     }
     let mut message = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if message.is_empty() {
@@ -64,135 +107,87 @@ pub fn trust_cert(path: &str) -> Result<(), String> {
     Err(message)
 }
 
-pub fn cert_trusted() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    for args in [
-        ["dump-trust-settings"].as_slice(),
-        ["dump-trust-settings", "-d"].as_slice(),
-    ] {
-        if let Ok(output) = Command::new("security").args(args).output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let err = String::from_utf8_lossy(&output.stderr);
-            if text.contains(CA_NAME) || err.contains(CA_NAME) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn active_service() -> Result<String, String> {
-    let route = command_output("route", &["-n", "get", "default"])?;
-    if let Some(iface) = iface_from_route(&route) {
-        let ports = command_output("networksetup", &["-listallhardwareports"])?;
-        if let Some(service) = service_for_device(&ports, &iface) {
-            return Ok(service);
-        }
-    }
-    let list = command_output("networksetup", &["-listallnetworkservices"])?;
-    fallback_service(&list).ok_or_else(|| "找不到可用的网络服务".into())
-}
-
-fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|err| format!("{program}: {err}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("{program} 执行失败")
-        } else {
-            err
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .status()
-        .map_err(|err| format!("{program}: {err}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{} {}", program, args.join(" ")))
-    }
-}
-
-fn iface_from_route(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim();
-        line.strip_prefix("interface:")
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
-}
-
-fn service_for_device(text: &str, device: &str) -> Option<String> {
-    let mut current = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Hardware Port:") {
-            current = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("Device:") {
-            if rest.trim() == device {
-                return current.filter(|name| !name.is_empty());
-            }
-        }
-    }
-    None
-}
-
-fn fallback_service(list: &str) -> Option<String> {
-    let mut first = None;
-    let mut ethernet = None;
-    let mut lan = None;
-    for (index, line) in list.lines().enumerate() {
-        let line = line.trim();
-        if index == 0 || line.is_empty() || line.starts_with('*') || line.starts_with("An asterisk")
-        {
-            continue;
-        }
-        if first.is_none() {
-            first = Some(line.to_string());
-        }
-        if line == "Wi-Fi" {
-            return Some(line.to_string());
-        }
-        if line == "Ethernet" {
-            ethernet = Some(line.to_string());
-        } else if line.contains("LAN") && lan.is_none() {
-            lan = Some(line.to_string());
-        }
-    }
-    ethernet.or(lan).or(first)
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'"'"'"#))
+pub fn cert_trusted(path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && Command::new("/usr/bin/security")
+            .args(["verify-cert", "-p", "basic", "-l", "-L", "-q", "-c"])
+            .arg(path)
+            .output()
+            .is_ok_and(|output| output.status.success())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn parses_route_and_hardware_ports() {
-        let route = "destination: default\n  interface: en0\n";
-        assert_eq!(iface_from_route(route).as_deref(), Some("en0"));
-        let ports = "Hardware Port: Ethernet\nDevice: en1\n\nHardware Port: Wi-Fi\nDevice: en0\n";
-        assert_eq!(service_for_device(ports, "en0").as_deref(), Some("Wi-Fi"));
-        let list = "An asterisk (*) denotes that a network service is disabled.\n*Thunderbolt Bridge\nEthernet\nWi-Fi\n";
-        assert_eq!(fallback_service(list).as_deref(), Some("Wi-Fi"));
+    fn restores_only_owned_protocols_in_isolated_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("preferences.plist");
+        let fixture = r#"
+function run(argv) {
+    const prefs = $.SCPreferencesCreate(null, $("TcpShow tests"), $(argv[0]));
+    const root = "/NetworkServices/test-service";
+    const path = root + "/Proxies";
+    const host = "127.0.0.1";
+    const port = 8888;
+    const settings = () => ObjC.deepUnwrap(readPath(prefs, path));
+    const write = (path, dict) => {
+        checked($.SCPreferencesPathSetValue(prefs, $(path), $(dict)), "fixture set");
+    };
+    const toggle = (lease, apply = () => true) => update(prefs, "test-service", host, port, lease, () => true, apply);
+    const expect = (ok, message) => { if (!ok) throw Error(message); };
+
+    write(root, {UserDefinedName: "fixture"});
+    let lease = toggle(null).lease;
+    expect(settings().HTTPPort === port && settings().HTTPSProxy === host, "install both protocols");
+    expect(toggle(lease).lease === null && readPath(prefs, path).isNil(), "restore absent preferences");
+
+    write(path, {HTTPEnable: 0, HTTPProxy: "original", HTTPPort: 3128,
+        HTTPSEnable: 1, HTTPSProxy: "secure", HTTPSPort: 4443, ExceptionsList: ["localhost"]});
+    lease = toggle(null).lease;
+    const outside = settings();
+    outside.HTTPSPort = 9000;
+    outside.ExceptionsList = ["example.test"];
+    write(path, outside);
+    expect(toggle(lease).lease === null, "release ownership");
+    const after = settings();
+    expect(after.HTTPEnable === 0 && after.HTTPProxy === "original" && after.HTTPPort === 3128,
+        "restore disabled proxy with saved endpoint");
+    expect(after.HTTPSPort === 9000 && after.HTTPSProxy === host, "preserve external edit");
+    expect(after.ExceptionsList[0] === "example.test", "preserve unrelated key");
+
+    write(path, {HTTPEnable: 1, HTTPProxy: "original", HTTPPort: 1234});
+    lease = toggle(null, () => false).lease;
+    expect(lease.pendingApply, "retain lease after failed apply");
+    expect(toggle(lease).lease === null && settings().HTTPProxy === "original", "retry rollback");
+    write(path, {ProxyAutoConfigEnable: 1});
+    let blocked = false;
+    try { toggle(null); } catch (_) { blocked = true; }
+    expect(blocked && settings().HTTPEnable === undefined, "preflight PAC");
+    return "ok";
+}"#;
+        let script = format!("{PROXY_PREFERENCES}\n{fixture}");
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn quotes_paths() {
-        assert_eq!(shell_quote("/tmp/a b.pem"), "'/tmp/a b.pem'");
-        assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    fn fresh_ca_with_the_app_name_is_untrusted() {
+        let directory = tempfile::tempdir().unwrap();
+        let ca = crate::ca::Ca::load_or_create_in(directory.path()).unwrap();
+        assert!(!cert_trusted(&ca.cert_path()));
+        assert!(!cert_trusted(&directory.path().join("missing.pem")));
     }
 }

@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-struct Addr {
-    name: String,
-    ip: Ipv4Addr,
+#[derive(Clone)]
+pub struct Addr {
+    pub name: String,
+    pub ip: Ipv4Addr,
 }
 
+#[derive(Clone)]
 struct Cache {
     at: Instant,
     addrs: Vec<Ipv4Addr>,
     preferred: Option<Ipv4Addr>,
+    candidates: Vec<Addr>,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -25,8 +28,8 @@ pub fn ipv4_addrs() -> Vec<Ipv4Addr> {
     refresh().addrs.clone()
 }
 
-pub fn has_virtual_adapter() -> bool {
-    refresh().addrs.iter().copied().any(is_fake_ip)
+pub fn interfaces() -> Vec<Addr> {
+    refresh().candidates
 }
 
 fn refresh() -> Cache {
@@ -63,11 +66,15 @@ fn refresh() -> Cache {
             }
         }
     }
-    let preferred = choose_preferred(&candidates, wifi_device().as_deref());
+    static WIFI: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let wifi = WIFI.get_or_init(wifi_device).as_deref();
+    let preferred = choose_preferred(&candidates, wifi);
+    candidates.sort_by_key(|addr| (Some(addr.ip) != preferred, addr.name.clone(), addr.ip));
     let cache = Cache {
         at: Instant::now(),
         addrs: all,
         preferred,
+        candidates,
     };
     *guard = Some(cache.clone());
     cache
@@ -77,7 +84,7 @@ fn choose_preferred(candidates: &[Addr], wifi: Option<&str>) -> Option<Ipv4Addr>
     if let Some(device) = wifi {
         if let Some(ip) = candidates
             .iter()
-            .find(|item| item.name == device && is_lan(item.ip))
+            .find(|item| item.name == device)
             .map(|item| item.ip)
         {
             return Some(ip);
@@ -85,15 +92,15 @@ fn choose_preferred(candidates: &[Addr], wifi: Option<&str>) -> Option<Ipv4Addr>
     }
     candidates
         .iter()
-        .find(|item| is_lan(item.ip))
+        .min_by_key(|item| (item.name.starts_with("bridge"), !is_lan(item.ip)))
         .map(|item| item.ip)
 }
 
 fn usable_iface(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     const SKIP: &[&str] = &[
-        "utun", "ipsec", "ppp", "awdl", "llw", "bridge", "vmnet", "vboxnet", "docker", "veth",
-        "gif", "stf", "anpi",
+        "utun", "ipsec", "ppp", "awdl", "llw", "vmnet", "vboxnet", "docker", "veth", "gif", "stf",
+        "anpi",
     ];
     !SKIP.iter().any(|prefix| name.starts_with(prefix))
 }
@@ -146,16 +153,6 @@ fn is_wifi_port(name: &str) -> bool {
         || name.contains("无线")
 }
 
-impl Clone for Cache {
-    fn clone(&self) -> Self {
-        Self {
-            at: self.at,
-            addrs: self.addrs.clone(),
-            preferred: self.preferred,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,17 +171,30 @@ mod tests {
     }
 
     #[test]
+    fn sharing_bridge_is_selectable_but_physical_networks_take_precedence() {
+        let bridge = addr("bridge100", "192.168.2.1");
+        assert!(usable_iface(&bridge.name));
+        assert_eq!(
+            choose_preferred(std::slice::from_ref(&bridge), None),
+            Some(bridge.ip)
+        );
+        let ethernet = addr("en1", "10.0.0.2");
+        let expected = ethernet.ip;
+        assert_eq!(choose_preferred(&[bridge, ethernet], None), Some(expected));
+    }
+
+    #[test]
     fn parses_wifi_device() {
         let text = "Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n\nHardware Port: Wi-Fi\nDevice: en0\n";
         assert_eq!(wifi_device_from_ports(text).as_deref(), Some("en0"));
     }
 
     #[test]
-    fn live_address_is_private_lan() {
+    fn live_address_is_a_selectable_interface() {
         let Some(ip) = preferred_ipv4() else {
             return;
         };
-        assert!(is_lan(ip), "{ip} 不是手机能访问的局域网地址");
+        assert!(interfaces().iter().any(|addr| addr.ip == ip));
         assert!(!is_fake_ip(ip), "{ip} 是虚拟网卡地址");
     }
 

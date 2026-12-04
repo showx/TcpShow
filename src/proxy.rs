@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,20 +15,19 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
 use hyper::{Request, Response};
-use hyper_rustls::HttpsConnectorBuilder;
+use hyper_rustls::{ConfigBuilderExt, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::ClientConfig;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::ca::{install_crypto, Ca};
 use crate::guide;
-use crate::store::{decode_for_display, Session, Store, DISPLAY_CAP};
+use crate::phone::{Connection as PhoneConnection, Event as PhoneEvent, Peers, PhonePeer};
+use crate::store::{decode_for_display, CaptureMeta, Session, Store, DISPLAY_CAP};
 
 const BUFFER_CAP: usize = 8 * 1024 * 1024;
 
@@ -42,15 +41,31 @@ pub struct ProxyHandle {
     shutdown: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    peers: Arc<Peers>,
 }
 
 impl ProxyHandle {
     pub fn start(addr: &str, ca: Option<Arc<Ca>>, store: Arc<Store>) -> anyhow::Result<Self> {
         install_crypto();
+        let tls = ClientConfig::builder()
+            .with_native_roots()
+            .context("无法读取系统信任的上游证书")?
+            .with_no_client_auth();
+        Self::start_with_tls(addr, ca, store, tls)
+    }
+
+    fn start_with_tls(
+        addr: &str,
+        ca: Option<Arc<Ca>>,
+        store: Arc<Store>,
+        tls: ClientConfig,
+    ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let running = Arc::new(AtomicBool::new(false));
         let running_thread = Arc::clone(&running);
+        let peers = Arc::new(Peers::default());
+        let listener_peers = Arc::clone(&peers);
         let addr = addr.to_string();
         let thread = std::thread::Builder::new()
             .name("tcpshow-proxy".into())
@@ -84,10 +99,11 @@ impl ProxyHandle {
                     let _ = ready_tx.send(Ok(bound));
                     let listen_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
                     let state = State {
-                        client: build_client(),
+                        client: build_client(tls),
                         ca,
                         store,
                         listen_port,
+                        peers: listener_peers,
                     };
                     if let Err(err) = serve(listener, state, shutdown_rx).await {
                         eprintln!("TcpShow: 代理退出: {err}");
@@ -102,6 +118,7 @@ impl ProxyHandle {
             shutdown,
             thread: Some(thread),
             running,
+            peers,
         })
     }
 
@@ -113,12 +130,21 @@ impl ProxyHandle {
         self.running.load(Ordering::Relaxed)
     }
 
+    pub fn phone_peers_for(&self, local_ip: Ipv4Addr) -> Vec<PhonePeer> {
+        self.peers.for_interface(local_ip)
+    }
+
+    pub fn reset_phone_peers(&self) {
+        self.peers.reset();
+    }
+
     pub fn stop(&mut self) {
         let _ = self.shutdown.send(true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
         self.running.store(false, Ordering::Relaxed);
+        self.reset_phone_peers();
     }
 }
 
@@ -134,6 +160,7 @@ struct State {
     ca: Option<Arc<Ca>>,
     store: Arc<Store>,
     listen_port: u16,
+    peers: Arc<Peers>,
 }
 
 async fn serve(
@@ -153,33 +180,43 @@ async fn serve(
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |req| {
-                        let state = state.clone();
-                        async move { Ok::<_, std::convert::Infallible>(state.handle(req, peer).await) }
-                    });
-                    let connection = http1::Builder::new()
-                        .preserve_header_case(true)
-                        .title_case_headers(true)
-                        .serve_connection(io, service)
-                        .with_upgrades();
-                    if let Err(err) = connection.await {
-                        let text = err.to_string();
-                        if !text.contains("connection closed") && !text.contains("reset") {
-                            eprintln!("TcpShow: 连接结束: {text}");
-                        }
-                    }
-                });
+                let remote = stream.local_addr().ok()
+                    .and_then(|local| state.peers.connection(peer.ip(), local.ip()));
+                tokio::spawn(serve_connection(stream, state.clone(), remote));
             }
         }
     }
     Ok(())
 }
 
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    state: State,
+    peer: Option<PhoneConnection>,
+) {
+    let service = service_fn(move |req| {
+        let state = state.clone();
+        async move { Ok::<_, std::convert::Infallible>(state.handle(req, peer).await) }
+    });
+    let connection = http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    if let Err(err) = connection.await {
+        let text = err.to_string();
+        if !text.contains("connection closed") && !text.contains("reset") {
+            eprintln!("TcpShow: 连接结束: {text}");
+        }
+    }
+}
+
 impl State {
-    async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<OutBody> {
+    async fn handle(
+        &self,
+        req: Request<Incoming>,
+        peer: Option<PhoneConnection>,
+    ) -> Response<OutBody> {
         if req.method() != Method::CONNECT {
             if let Some(page) =
                 guide::classify(req.method(), req.uri(), req.headers(), self.listen_port)
@@ -194,29 +231,63 @@ impl State {
                     der.as_deref(),
                     pem.as_deref(),
                 );
+                if *req.method() == Method::GET && doc.status == 200 {
+                    match page {
+                        guide::Page::Home => self.peers.record(peer, PhoneEvent::Guide),
+                        guide::Page::Cert | guide::Page::Pem | guide::Page::Profile => {
+                            self.peers.record(peer, PhoneEvent::Certificate);
+                        }
+                        _ => {}
+                    }
+                }
                 return document_response(doc);
             }
         }
         if req.method() == Method::CONNECT {
             return self.handle_connect(req, peer);
         }
-        self.forward(req, peer, false).await
+        let explicit = matches!(req.uri().scheme_str(), Some("http" | "https"))
+            && req.uri().authority().is_some();
+        if explicit {
+            self.peers.record(peer, PhoneEvent::Proxy);
+        }
+        if is_check_request(req.uri(), req.headers()) {
+            if !explicit || req.uri().scheme_str() != Some("http") {
+                return text_response(
+                    StatusCode::BAD_REQUEST,
+                    "请通过 Wi-Fi HTTP 代理打开测试地址",
+                );
+            }
+            return check_response(req.method(), req.uri(), false);
+        }
+        self.forward(req, false).await
     }
 
-    fn handle_connect(&self, req: Request<Incoming>, peer: SocketAddr) -> Response<OutBody> {
-        let hostport = req
-            .uri()
-            .authority()
-            .map(|authority| authority.to_string())
-            .unwrap_or_default();
-        if hostport.is_empty() {
-            return text_response(StatusCode::BAD_REQUEST, "CONNECT 缺少目标地址");
-        }
+    fn handle_connect(
+        &self,
+        req: Request<Incoming>,
+        peer: Option<PhoneConnection>,
+    ) -> Response<OutBody> {
+        let authority = req.uri().authority().filter(|authority| {
+            req.uri().scheme().is_none()
+                && !authority.host().is_empty()
+                && !authority.as_str().contains('@')
+                && authority.port_u16().is_some_and(|port| port != 0)
+        });
+        let Some(authority) = authority else {
+            return text_response(StatusCode::BAD_REQUEST, "CONNECT 需要有效的目标主机和端口");
+        };
+        let hostport = authority.to_string();
+        self.peers.record(peer, PhoneEvent::Proxy);
+        let started = Instant::now();
+        let capture = CaptureMeta::new(req.version());
         let state = self.clone();
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
-                Ok(upgraded) => state.mitm(upgraded, hostport, peer).await,
-                Err(err) => state.fail_connect(&hostport, format!("连接升级失败: {err}")),
+                Ok(upgraded) => state.mitm(upgraded, hostport, peer, started, capture).await,
+                Err(err) => {
+                    state.fail_connect(&hostport, format!("连接升级失败: {err}"), started, capture)
+                }
             }
         });
         Response::builder()
@@ -225,10 +296,17 @@ impl State {
             .unwrap()
     }
 
-    async fn mitm(&self, upgraded: Upgraded, hostport: String, peer: SocketAddr) {
+    async fn mitm(
+        &self,
+        upgraded: Upgraded,
+        hostport: String,
+        peer: Option<PhoneConnection>,
+        started: Instant,
+        capture: CaptureMeta,
+    ) {
         let host = host_only(&hostport);
         let Some(ca) = self.ca.clone() else {
-            self.fail_connect(&hostport, "证书未生成".into());
+            self.fail_connect(&hostport, "证书未生成".into(), started, capture);
             return;
         };
         let mut config = rustls::ServerConfig::builder()
@@ -242,20 +320,30 @@ impl State {
         let tls = match acceptor.accept(TokioIo::new(upgraded)).await {
             Ok(tls) => tls,
             Err(err) => {
-                self.fail_connect(
-                    &hostport,
-                    format!("TLS 握手失败: {err}（CA 未被系统信任，请点「安装证书」并输入密码）"),
-                );
+                self.peers
+                    .record(peer, PhoneEvent::TlsFailed(&err.to_string()));
+                self.fail_connect(&hostport, format!("TLS 握手失败: {err}"), started, capture);
                 return;
             }
         };
         let state = self.clone();
+        let check_tunnel = is_check_host(&host);
         let service = service_fn(move |req| {
             let state = state.clone();
             let hostport = hostport.clone();
             async move {
+                state.peers.record(peer, PhoneEvent::Https);
+                if check_tunnel {
+                    return Ok(check_response(req.method(), req.uri(), true));
+                }
+                if is_check_request(req.uri(), req.headers()) {
+                    return Ok(text_response(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        "测试地址与 HTTPS 隧道目标不一致",
+                    ));
+                }
                 let req = rewrite_https(req, &hostport);
-                Ok::<_, std::convert::Infallible>(state.forward(req, peer, true).await)
+                Ok::<_, std::convert::Infallible>(state.forward(req, true).await)
             }
         });
         let io = TokioIo::new(tls);
@@ -266,16 +354,20 @@ impl State {
             .await;
     }
 
-    fn fail_connect(&self, hostport: &str, error: String) {
+    fn fail_connect(&self, hostport: &str, error: String, started: Instant, capture: CaptureMeta) {
         let host = host_only(hostport);
+        if is_check_host(&host) {
+            return;
+        }
         let _ = self.store.begin(Session {
             id: 0,
             updated: 0,
+            capture,
             scheme: "https".into(),
             method: "CONNECT".into(),
             host: host.clone(),
             path: "/".into(),
-            url: format!("https://{host}/"),
+            url: format!("https://{hostport}/"),
             status: 0,
             content_type: String::new(),
             req_headers: Vec::new(),
@@ -287,18 +379,14 @@ impl State {
             resp_truncated: false,
             req_size: 0,
             resp_size: 0,
-            duration: Some(Duration::ZERO),
+            duration: Some(started.elapsed()),
             error,
         });
     }
 
-    async fn forward(
-        &self,
-        req: Request<Incoming>,
-        _peer: SocketAddr,
-        mitm: bool,
-    ) -> Response<OutBody> {
+    async fn forward(&self, req: Request<Incoming>, mitm: bool) -> Response<OutBody> {
         let started = Instant::now();
+        let mut capture = CaptureMeta::new(req.version());
         let (parts, body) = req.into_parts();
         let method = parts.method.clone();
         let uri = match absolute_uri(&parts.uri, &parts.headers, mitm) {
@@ -311,8 +399,9 @@ impl State {
                 return text_response(StatusCode::BAD_REQUEST, &format!("读取请求失败: {err}"))
             }
         };
+        let (req_size, size_known) = loaded.size();
         let (req_bytes, req_forward, req_truncated) = split_loaded(loaded);
-        let req_size = content_length(&parts.headers).unwrap_or(req_bytes.len() as u64);
+        capture.request_size_known = size_known;
         let req_headers = with_host(
             pretty_headers(&parts.headers),
             host_header(&uri, &parts.headers),
@@ -323,10 +412,16 @@ impl State {
             .scheme_str()
             .unwrap_or(if mitm { "https" } else { "http" })
             .to_string();
-        let req_display = decode_for_display(&req_headers, &req_bytes);
+        let req_display = if self.store.recording() {
+            decode_for_display(&req_headers, &req_bytes)
+        } else {
+            String::new()
+        };
+        capture.request_ready_after = started.elapsed();
         let session_id = self.store.begin(Session {
             id: 0,
             updated: 0,
+            capture,
             scheme: scheme.clone(),
             method: method.to_string(),
             host,
@@ -334,9 +429,9 @@ impl State {
             url: uri.to_string(),
             status: 0,
             content_type: String::new(),
-            req_headers: req_headers.clone(),
+            req_headers,
             resp_headers: Vec::new(),
-            req_body: req_bytes.clone(),
+            req_body: req_bytes,
             req_display,
             resp_display: String::new(),
             req_truncated,
@@ -351,7 +446,7 @@ impl State {
         apply_length(
             &mut upstream_headers,
             &method,
-            req_forward_len(&req_forward),
+            size_known.then_some(req_size),
         );
         let upstream = Request::builder()
             .method(method)
@@ -369,7 +464,7 @@ impl State {
         {
             Ok(Ok(response)) => response,
             Ok(Err(err)) => {
-                let message = friendly_error(&err.to_string());
+                let message = friendly_error(&format!("{:#}", anyhow::Error::new(err)));
                 self.fail(session_id, started, &message);
                 return text_response(StatusCode::BAD_GATEWAY, &message);
             }
@@ -380,55 +475,47 @@ impl State {
             }
         };
 
+        let response_headers_after = started.elapsed();
         let status = response.status();
         let (resp_parts, resp_body) = response.into_parts();
-        let loaded = match read_limited(resp_body, BUFFER_CAP).await {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let message = format!("读取响应失败: {err}");
-                self.fail(session_id, started, &message);
-                return text_response(StatusCode::BAD_GATEWAY, &message);
-            }
-        };
-        let (resp_bytes, resp_forward, resp_truncated) = split_loaded(loaded);
-        let resp_headers = pretty_headers(&resp_parts.headers);
-        let content_type = resp_parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let resp_size = content_length(&resp_parts.headers).unwrap_or(resp_bytes.len() as u64);
-        let resp_display = decode_for_display(&resp_headers, &resp_bytes);
-        if let Some(id) = session_id {
-            let duration = started.elapsed();
+        let headers = cleaned_headers(&resp_parts.headers);
+        let body = if let Some(id) = session_id {
+            let capture_headers = pretty_headers(&resp_parts.headers);
+            let content_type = resp_parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let live_text = content_type
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
             self.store.finish(id, |session| {
+                session.capture.response_version = Some(resp_parts.version);
+                session.capture.response_headers_after = Some(response_headers_after);
                 session.status = status.as_u16();
                 session.content_type = content_type;
-                session.resp_headers = resp_headers;
-                session.resp_display = resp_display;
-                session.resp_truncated = resp_truncated;
-                session.resp_size = if resp_truncated {
-                    resp_size.max(resp_bytes.len() as u64)
-                } else {
-                    resp_bytes.len() as u64
-                };
-                session.duration = Some(duration);
-                session.error.clear();
+                session.resp_headers = capture_headers.clone();
             });
-        }
-
-        let mut headers = cleaned_headers(&resp_parts.headers);
-        if let Some(len) = forward_len(&resp_forward) {
-            headers.remove(header::TRANSFER_ENCODING);
-            if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
-                headers.insert(header::CONTENT_LENGTH, value);
+            ObservedResponse {
+                body: resp_body,
+                store: Arc::clone(&self.store),
+                id: Some(id),
+                started,
+                headers: capture_headers,
+                prefix: Vec::new(),
+                received: 0,
+                live_text,
+                preview_at: None,
+                previewed: 0,
             }
+            .map_err(|err| Box::new(err) as DynErr)
+            .boxed()
         } else {
-            headers.remove(header::CONTENT_LENGTH);
-            headers.remove(header::TRANSFER_ENCODING);
-        }
-        let mut response = Response::new(resp_forward);
+            resp_body.map_err(|err| Box::new(err) as DynErr).boxed()
+        };
+        let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
@@ -444,6 +531,111 @@ impl State {
             session.error = message;
             session.duration = Some(duration);
         });
+    }
+}
+
+// Observe bytes as the downstream connection requests them. Waiting for a full
+// body here would stall long-lived responses such as server-sent events.
+struct ObservedResponse {
+    body: Incoming,
+    store: Arc<Store>,
+    id: Option<u64>,
+    started: Instant,
+    headers: Vec<(String, String)>,
+    prefix: Vec<u8>,
+    received: u64,
+    live_text: bool,
+    preview_at: Option<Instant>,
+    previewed: usize,
+}
+
+impl ObservedResponse {
+    fn observe(&mut self, data: &[u8]) {
+        self.received += data.len() as u64;
+        let keep = data.len().min(DISPLAY_CAP - self.prefix.len());
+        self.prefix.extend_from_slice(&data[..keep]);
+
+        if self.live_text
+            && self
+                .preview_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            // Bound the cost of an open-ended SSE stream's live text preview.
+            const LIVE_CAP: usize = 64 * 1024;
+            let text_end = self.prefix.len().min(LIVE_CAP);
+            let preview = if self.previewed != text_end {
+                self.previewed = text_end;
+                Some(decode_for_display(&self.headers, &self.prefix[..text_end]))
+            } else {
+                None
+            };
+            if let Some(id) = self.id {
+                self.store.finish(id, |s| {
+                    s.resp_size = self.received;
+                    s.resp_truncated = self.received > LIVE_CAP as u64;
+                    if let Some(preview) = preview {
+                        s.resp_display = preview;
+                    }
+                });
+            }
+            self.preview_at = Some(Instant::now());
+        }
+    }
+
+    fn finish(&mut self, error: Option<String>) {
+        let Some(id) = self.id.take() else { return };
+        let duration = self.started.elapsed();
+        let display = decode_for_display(&self.headers, &self.prefix);
+        self.store.finish(id, |s| {
+            s.resp_display = display;
+            s.resp_size = self.received;
+            s.resp_truncated = self.received > self.prefix.len() as u64;
+            s.capture.response_size_known = error.is_none();
+            s.duration = Some(duration);
+            if let Some(error) = error {
+                s.error = error;
+            }
+        });
+    }
+}
+
+impl HttpBody for ObservedResponse {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        match &frame {
+            Some(Ok(frame)) => {
+                if let Some(bytes) = frame.data_ref() {
+                    self.observe(bytes);
+                }
+                if self.body.is_end_stream() {
+                    self.finish(None);
+                }
+            }
+            Some(Err(err)) => self.finish(Some(format!("读取响应失败: {err}"))),
+            None => self.finish(None),
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for ObservedResponse {
+    fn drop(&mut self) {
+        // Hyper may skip polling an empty body, or stop after the known last frame.
+        let completed = self.body.is_end_stream();
+        self.finish((!completed).then(|| "响应流在传输完成前关闭".into()));
     }
 }
 
@@ -469,62 +661,7 @@ impl rustls::server::ResolvesServerCert for HostResolver {
     }
 }
 
-#[derive(Debug)]
-struct NoVerifier;
-
-impl ServerCertVerifier for NoVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn build_client() -> HttpClient {
-    // 调试抓包：上游证书错误也要能看到响应，和 Charles 的默认行为一致。
-    let config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerifier))
-        .with_no_client_auth();
+fn build_client(config: ClientConfig) -> HttpClient {
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_or_http()
@@ -539,6 +676,22 @@ fn build_client() -> HttpClient {
 enum Loaded<B> {
     Full(Bytes),
     Partial { head: Bytes, rest: B },
+}
+
+impl<B: HttpBody> Loaded<B> {
+    // Without a declared length the buffered prefix is a lower bound while streaming.
+    fn size(&self) -> (u64, bool) {
+        match self {
+            Self::Full(bytes) => (bytes.len() as u64, true),
+            Self::Partial { head, rest } => {
+                let prefix = head.len() as u64;
+                match rest.size_hint().exact() {
+                    Some(remaining) => (prefix.saturating_add(remaining), true),
+                    None => (prefix, false),
+                }
+            }
+        }
+    }
 }
 
 async fn read_limited<B>(mut body: B, limit: usize) -> Result<Loaded<B>, String>
@@ -621,14 +774,6 @@ where
     }
 }
 
-fn req_forward_len(body: &OutBody) -> Option<u64> {
-    HttpBody::size_hint(body).exact()
-}
-
-fn forward_len(body: &OutBody) -> Option<u64> {
-    HttpBody::size_hint(body).exact()
-}
-
 fn full_body(bytes: Bytes) -> OutBody {
     Full::new(bytes)
         .map_err(|err| -> DynErr { match err {} })
@@ -637,6 +782,32 @@ fn full_body(bytes: Bytes) -> OutBody {
 
 fn empty_body() -> OutBody {
     full_body(Bytes::new())
+}
+
+fn is_check_host(host: &str) -> bool {
+    host.trim_end_matches('.')
+        .eq_ignore_ascii_case("check.tcpshow.test")
+}
+
+fn is_check_request(uri: &Uri, headers: &HeaderMap) -> bool {
+    if let Some(host) = uri.host() {
+        return is_check_host(host);
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<http::uri::Authority>().ok())
+        .is_some_and(|authority| is_check_host(authority.host()))
+}
+
+fn check_response(method: &Method, uri: &Uri, https: bool) -> Response<OutBody> {
+    if uri.path() != "/" {
+        return text_response(StatusCode::NOT_FOUND, "测试页面不存在");
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "请使用浏览器打开测试页面");
+    }
+    document_response(guide::check_document(https))
 }
 
 fn document_response(doc: guide::Document) -> Response<OutBody> {
@@ -775,15 +946,6 @@ fn value_string(value: &HeaderValue) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
-fn content_length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()
-}
-
 fn cleaned_headers(src: &HeaderMap) -> HeaderMap {
     let extra = connection_names(src);
     let mut dst = HeaderMap::new();
@@ -809,7 +971,7 @@ fn connection_names(headers: &HeaderMap) -> Vec<HeaderName> {
         .collect()
 }
 
-fn is_hop(name: &str) -> bool {
+pub(crate) fn is_hop(name: &str) -> bool {
     matches!(
         name,
         "connection"
@@ -853,7 +1015,9 @@ fn host_only(hostport: &str) -> String {
 
 fn friendly_error(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    if lower.contains("certificate") {
+        format!("上游 TLS 证书验证失败: {err}")
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         format!("连接上游超时: {err}")
     } else if lower.contains("connection refused") {
         format!("上游拒绝连接: {err}")
@@ -879,12 +1043,13 @@ mod tests {
 
     #[tokio::test]
     async fn captures_http_and_post_body() {
-        let upstream = spawn_origin(false).await;
+        let upstream = spawn_origin(None).await;
         let (proxy, store, _dir) = start_proxy().await;
         let client = client_for(proxy.addr());
         let response = client
-            .post(format!("{upstream}/hello"))
-            .body("hi")
+            .post(format!("{upstream}/hello?key=private-query"))
+            .header("x-client-secret", "private-header")
+            .body("hi private-body")
             .send()
             .await
             .unwrap();
@@ -897,12 +1062,39 @@ mod tests {
         assert!(detail.req_body_full.contains("hi"));
         assert!(detail.resp_body_full.contains("\"ok\""));
         assert!(detail.meta.contains("200"));
+        let mut export = Vec::new();
+        assert_eq!(crate::har::write(&store, &[1], &mut export).unwrap(), 1);
+        let raw = std::str::from_utf8(&export).unwrap();
+        assert!(!raw.contains("private-"));
+        let har: serde_json::Value = serde_json::from_slice(&export).unwrap();
+        let entry = &har["log"]["entries"][0];
+        assert_eq!(har["log"]["version"], "1.2");
+        assert_eq!(entry["request"]["url"], format!("{upstream}/hello"));
+        assert_eq!(entry["request"]["bodySize"], 15);
+        assert_eq!(entry["request"]["httpVersion"], "HTTP/1.1");
+        assert_eq!(entry["response"]["httpVersion"], "HTTP/1.1");
+        assert_eq!(entry["response"]["bodySize"], text.len());
+        assert_eq!(entry["response"]["content"]["mimeType"], "application/json");
+        assert!(entry["response"]["content"].get("text").is_none());
+        assert_eq!(entry["_captureState"], "complete");
+        assert!(entry["time"].as_f64().unwrap() > 0.0);
+        assert!(entry["startedDateTime"].as_str().unwrap().ends_with('Z'));
     }
 
     #[tokio::test]
     async fn captures_https() {
-        let upstream = spawn_origin(true).await;
-        let (proxy, store, _dir) = start_proxy().await;
+        let (acceptor, cert) = test_acceptor();
+        let upstream = spawn_origin(Some(acceptor)).await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let tls = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(Ca::load_or_create_in(dir.path()).unwrap());
+        let store = Arc::new(Store::new());
+        let proxy =
+            ProxyHandle::start_with_tls("127.0.0.1:0", Some(ca), store.clone(), tls).unwrap();
         let client = client_for(proxy.addr());
         let response = client.get(format!("{upstream}/ping")).send().await.unwrap();
         let text = response.text().await.unwrap();
@@ -912,6 +1104,65 @@ mod tests {
         assert!(detail.title.starts_with("GET https://"));
         assert!(detail.resp_body_full.contains("pong"));
         assert!(detail.meta.contains("200"));
+    }
+
+    #[tokio::test]
+    async fn forwards_first_event_before_origin_finishes_then_records_full_size() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/events", listener.local_addr().unwrap());
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let tail = vec![b'x'; DISPLAY_CAP + 5];
+        let total = 9 + tail.len();
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: 1\n\n\r\n").await.unwrap();
+            gate.await.unwrap();
+            socket
+                .write_all(format!("{:x}\r\n", tail.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&tail).await.unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+        let (proxy, store, _dir) = start_proxy().await;
+        let mut response = client_for(proxy.addr()).get(url).send().await.unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), "data: 1\n\n");
+        assert_eq!(
+            store.inspect(1, |s| (s.duration.is_none(), s.resp_display.clone())),
+            Some((true, "data: 1\n\n".to_owned()))
+        );
+        release.send(()).unwrap();
+        let tail = response.bytes().await.unwrap();
+        assert_eq!(tail.len() + 9, total);
+        assert!(tail.iter().all(|b| *b == b'x'));
+        origin.await.unwrap();
+        wait_done(&store).await;
+        assert_eq!(
+            store.inspect(1, |s| (
+                s.resp_size,
+                s.resp_truncated,
+                s.resp_display.len(),
+                s.error.clone()
+            )),
+            Some((total as u64, true, DISPLAY_CAP, String::new()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_untrusted_https_origin_and_records_reason() {
+        let (acceptor, _) = test_acceptor();
+        let upstream = spawn_origin(Some(acceptor)).await;
+        let (proxy, store, _dir) = start_proxy().await;
+        let response = client_for(proxy.addr()).get(upstream).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(store.detail(1).unwrap().error.contains("证书验证失败"));
     }
 
     #[tokio::test]
@@ -953,6 +1204,216 @@ mod tests {
         assert_eq!(store.len(), 0);
     }
 
+    #[tokio::test]
+    async fn phone_onboarding_uses_observed_requests_and_offline_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(Ca::load_or_create_in(dir.path()).unwrap());
+        let store = Arc::new(Store::new());
+        let peers = Arc::new(Peers::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls = ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let state = State {
+            client: build_client(tls),
+            ca: Some(ca.clone()),
+            store: store.clone(),
+            listen_port: addr.port(),
+            peers: peers.clone(),
+        };
+        // The requests, CONNECT tunnel, and TLS handshake use sockets. Supply the
+        // remote identity at the accept boundary without changing a network interface.
+        let mobile = "192.0.2.88".parse().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let local_ip = socket.local_addr().unwrap().ip();
+                let peer = state.peers.connection(mobile, local_ip);
+                tokio::spawn(serve_connection(socket, state.clone(), peer));
+            }
+        });
+        let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}");
+        // Fetching a PAC file is not evidence the browser applied that configuration.
+        let _ = direct.get(format!("{url}/proxy.pac")).send().await.unwrap();
+        assert_eq!(
+            direct
+                .get(&url)
+                .header("Host", "check.tcpshow.test")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(direct
+            .head(format!("{url}/cert.crt"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(
+            direct
+                .get(format!("{url}/unknown"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // An origin-form request can be forwarded by the compatibility path,
+        // but its Host header alone does not show that a Wi-Fi proxy is active.
+        let upstream = spawn_origin(None).await;
+        let origin = upstream.parse::<Uri>().unwrap();
+        let ordinary = direct
+            .get(format!("{url}/ping"))
+            .header("Host", origin.authority().unwrap().as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ordinary.text().await.unwrap(), "pong");
+        store.clear();
+        assert!(peers.for_interface(Ipv4Addr::LOCALHOST).is_empty());
+
+        direct
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let seen = || {
+            peers
+                .for_interface(Ipv4Addr::LOCALHOST)
+                .into_iter()
+                .find(|p| p.ip == mobile)
+                .unwrap()
+        };
+        assert!(seen().guide_seen && !seen().cert_requested && !seen().proxy_seen);
+        direct
+            .get(format!("{url}/ios"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(seen().cert_requested && !seen().proxy_seen);
+
+        let proxied = || {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(&url).unwrap())
+                .tls_built_in_root_certs(false)
+                .timeout(Duration::from_secs(3))
+        };
+        let untrusted = proxied().build().unwrap();
+        let http = "http://check.tcpshow.test/";
+        let https = "https://check.tcpshow.test/";
+        let verified = untrusted
+            .get(http)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            verified.bytes().await.unwrap(),
+            guide::check_document(false).body
+        );
+        assert!(seen().proxy_seen && !seen().https_seen);
+        assert!(untrusted.get(https).send().await.is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while seen().last_tls_error.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!seen().https_seen);
+        let trusted = proxied()
+            .add_root_certificate(reqwest::Certificate::from_der(ca.cert_der()).unwrap())
+            .build()
+            .unwrap();
+        let verified = trusted
+            .get(https)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            verified.bytes().await.unwrap(),
+            guide::check_document(true).body
+        );
+        assert!(seen().https_seen && seen().last_tls_error.is_none());
+        assert_eq!(store.len(), 0);
+
+        // Reuse the very same TCP connection across the reset. Only a newly
+        // accepted connection can contribute observations to the next network.
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let guide_request = || {
+            Request::get("/")
+                .header(header::HOST, addr.to_string())
+                .body(empty_body())
+                .unwrap()
+        };
+        sender
+            .send_request(guide_request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        peers.reset();
+        sender
+            .send_request(guide_request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        assert!(peers.for_interface(Ipv4Addr::LOCALHOST).is_empty());
+        let new_connection = reqwest::Client::builder().no_proxy().build().unwrap();
+        new_connection
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(seen().guide_seen && !seen().https_seen && !seen().proxy_seen);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_proxy_self_checks_do_not_create_phone_peers() {
+        let (mut proxy, store, _dir) = start_proxy().await;
+        let client = client_for(proxy.addr());
+        for url in ["http://check.tcpshow.test/", "https://check.tcpshow.test/"] {
+            let response = client
+                .get(url)
+                .header("X-Forwarded-For", "192.0.2.90")
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+        }
+        assert!(proxy.phone_peers_for(Ipv4Addr::LOCALHOST).is_empty());
+        assert_eq!(store.len(), 0);
+        let device = proxy
+            .peers
+            .connection("192.0.2.91".parse().unwrap(), Ipv4Addr::LOCALHOST.into());
+        proxy.peers.record(device, PhoneEvent::Guide);
+        proxy.stop();
+        assert!(proxy.phone_peers_for(Ipv4Addr::LOCALHOST).is_empty());
+    }
+
     async fn start_proxy() -> (ProxyHandle, Arc<Store>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ca::load_or_create_in(dir.path()).unwrap());
@@ -973,21 +1434,18 @@ mod tests {
     async fn wait_done(store: &Store) {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
-            if let Some(detail) = store.detail(1) {
-                if detail.meta.contains("200") || detail.meta.contains("ERR") {
-                    return;
-                }
+            if store.inspect(1, |s| s.duration.is_some()) == Some(true) {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("会话没有完成: {}", store.len());
     }
 
-    async fn spawn_origin(tls: bool) -> String {
+    async fn spawn_origin(tls: Option<TlsAcceptor>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        if tls {
-            let acceptor = test_acceptor();
+        if let Some(acceptor) = tls {
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -1037,19 +1495,19 @@ mod tests {
             .unwrap())
     }
 
-    fn test_acceptor() -> TlsAcceptor {
+    fn test_acceptor() -> (TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
         install_crypto();
         let key = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let cert = CertificateDer::from(cert.der().to_vec());
+        let cert = cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
         );
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
+            .with_single_cert(vec![cert.clone()], key)
             .unwrap();
-        TlsAcceptor::from(Arc::new(config))
+        (TlsAcceptor::from(Arc::new(config)), cert)
     }
 }

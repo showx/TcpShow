@@ -50,13 +50,13 @@ impl Ca {
         }
         let cert_path = dir.join(CA_CERT);
         let key_path = dir.join(CA_KEY);
-        if cert_path.is_file() && key_path.is_file() {
-            match Self::load(dir, &cert_path, &key_path) {
-                Ok(ca) => return Ok(ca),
-                Err(err) => {
-                    eprintln!("TcpShow: 现有 CA 无法读取（{err}），将重新生成。如果之前安装过证书，需要重新点一次「安装证书」。");
-                }
-            }
+        if cert_path.try_exists()? || key_path.try_exists()? {
+            return Self::load(dir, &cert_path, &key_path).map_err(|err| {
+                anyhow!(
+                    "无法加载 {} 中已有的 CA：{err:#}。请检查 ca.pem 和 ca.key 是否齐全。",
+                    dir.display()
+                )
+            });
         }
         Self::create(dir, &cert_path, &key_path)
     }
@@ -216,7 +216,7 @@ fn truncate_cn(host: &str) -> String {
 fn write_file(path: &Path, contents: &str, mode: u32) -> anyhow::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -243,6 +243,15 @@ mod tests {
         let again = Ca::load_or_create_in(dir.path()).unwrap();
         assert!(again.cert_path().is_file());
         assert!(again.certified("127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn preserves_existing_ca_files_if_the_pair_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(CA_CERT), b"existing").unwrap();
+        assert!(Ca::load_or_create_in(dir.path()).is_err());
+        assert_eq!(fs::read(dir.path().join(CA_CERT)).unwrap(), b"existing");
+        assert!(!dir.path().join(CA_KEY).exists());
     }
 
     #[test]
