@@ -1,3 +1,6 @@
+mod import;
+pub use import::read;
+
 use std::io::Write;
 use std::time::Duration;
 
@@ -18,7 +21,10 @@ pub fn write(store: &Store, ids: &[u64], mut writer: impl Write) -> anyhow::Resu
     writer.write_all(br#","comment":"Redacted metadata. Hosts, paths, header names, media types and lengths are retained. Bodies, query strings and credentials are omitted.","entries":["#)?;
     let mut count = 0;
     for &id in ids {
-        let Some(entry) = store.inspect(id, entry) else {
+        let Some(entry) = store
+            .inspect(id, |s| (!s.is_stream()).then(|| entry(s)))
+            .flatten()
+        else {
             continue;
         };
         let entry = entry?;
@@ -44,8 +50,24 @@ fn entry(session: &Session) -> anyhow::Result<Value> {
         .response_headers_after
         .unwrap_or(total)
         .clamp(prepared, total);
-    let send = ms(prepared);
-    let wait = ms(headers - prepared);
+    let net = meta.network.unwrap_or_default();
+    let [before, dns, tcp, tls, send, wait] = net.parts(headers - prepared);
+    // HAR 1.2 defines ssl as part of connect, not a second additive cost.
+    let blocked = if meta.network.is_some() {
+        ms(prepared + before)
+    } else {
+        -1.0
+    };
+    let send = if meta.network.is_some() {
+        ms(send)
+    } else {
+        ms(prepared)
+    };
+    let connect = if net.tcp.is_some() || net.tls.is_some() {
+        ms(tcp + tls)
+    } else {
+        -1.0
+    };
     let receive = ms(total - headers);
     let body_size = size(meta.response_size_known, session.resp_size);
     let encoded = session.resp_headers.iter().any(|(name, value)| {
@@ -67,7 +89,7 @@ fn entry(session: &Session) -> anyhow::Result<Value> {
         .unwrap_or("");
     Ok(json!({
         "startedDateTime": meta.started_at.format(&Rfc3339)?,
-        "time": send + wait + receive,
+        "time": ms(total),
         "request": {
             "method": session.method, "url": redacted_url(&session.url),
             "httpVersion": format!("{:?}", meta.request_version), "cookies": [],
@@ -86,8 +108,12 @@ fn entry(session: &Session) -> anyhow::Result<Value> {
         },
         "cache": {},
         "timings": {
-            "send": send, "wait": wait, "receive": receive,
-            "comment": "Proxy observations: request preparation, dispatch to upstream headers, then streamed response transfer. Pending entries include only observed milestones."
+            "blocked": blocked,
+            "dns": net.dns.map_or(-1.0, |_| ms(dns)),
+            "connect": connect,
+            "ssl": net.tls.map_or(-1.0, |_| ms(tls)),
+            "send": send, "wait": ms(wait), "receive": receive,
+            "comment": "Proxy observations. Blocked includes request preparation and local delays when measured. TLS is included in connect. Unavailable phases are -1."
         },
         "_captureState": state
     }))

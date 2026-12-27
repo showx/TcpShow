@@ -1,19 +1,111 @@
+mod archive;
+mod tabs;
+mod timing;
+pub use timing::NetworkTiming;
+
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_SESSIONS: usize = 10_000;
 const SESSION_BUDGET: usize = 128 * 1024 * 1024;
 pub const DISPLAY_CAP: usize = 2 * 1024 * 1024;
 
-#[derive(Clone)]
+pub const WS_FRAME_CAP: usize = 4096;
+const WS_COUNT: usize = 512;
+// Also leave space for JSON escaping when saved in the session metadata.
+const WS_PREVIEWS: usize = 192 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketFrame {
+    pub elapsed_ms: u64,
+    pub outbound: bool,
+    pub opcode: u8,
+    pub fin: bool,
+    pub len: u64,
+    pub hex: bool,
+    #[serde(default)]
+    pub compressed: bool,
+    #[serde(default)]
+    pub modified: bool,
+    #[serde(default)]
+    pub injected: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    // Counts data frames in this direction even while recording is paused.
+    // Needed only on fragmented messages. Older archives lack the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sequence: Option<u64>,
+    pub preview: Arc<str>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocketLog {
+    pub total: u64,
+    pub sent: u64,
+    pub received: u64,
+    pub frames: VecDeque<WebSocketFrame>,
+    #[serde(skip)]
+    preview_bytes: usize,
+}
+
+impl WebSocketLog {
+    pub fn push(&mut self, frame: WebSocketFrame) {
+        while self.frames.len() >= WS_COUNT
+            || self.preview_bytes + frame.preview.len() > WS_PREVIEWS
+        {
+            let Some(old) = self.frames.pop_front() else {
+                return;
+            };
+            self.preview_bytes -= old.preview.len();
+        }
+        self.preview_bytes += frame.preview.len();
+        self.total = self.total.saturating_add(1);
+        if frame.outbound {
+            self.sent = self.sent.saturating_add(frame.len);
+        } else {
+            self.received = self.received.saturating_add(frame.len);
+        }
+        self.frames.push_back(frame);
+    }
+
+    fn heap_bytes(&self) -> usize {
+        allocation_cost(size_of::<Self>())
+            + allocation_cost(self.frames.capacity() * size_of::<WebSocketFrame>())
+            + self.preview_bytes
+            + self.frames.len() * (32 + 2 * size_of::<usize>())
+    }
+}
+
+// A missing block is distinct from an empty body on older recordings.
+// HAR content.text is already decoded, even if Content-Encoding remains.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawResponse {
+    pub har_decoded: bool,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "archive::Capture", into = "archive::Capture")]
 pub struct CaptureMeta {
+    pub notes: String,
+    pub raw_response: Option<RawResponse>,
+    pub(crate) tab: u64,
+    pub process_lookup: Option<Duration>,
+    pub process: Option<crate::process::ClientProcess>,
+    pub network: Option<NetworkTiming>,
     pub started_at: time::OffsetDateTime,
     pub request_version: http::Version,
     pub response_version: Option<http::Version>,
@@ -21,11 +113,20 @@ pub struct CaptureMeta {
     pub response_headers_after: Option<Duration>,
     pub request_size_known: bool,
     pub response_size_known: bool,
+    pub tools: String,
+    pub websocket: Option<Box<WebSocketLog>>,
+    pub grpc: Option<Box<crate::grpc::Capture>>,
 }
 
 impl CaptureMeta {
     pub fn new(request_version: http::Version) -> Self {
         Self {
+            notes: String::new(),
+            tab: 0,
+            raw_response: None,
+            process_lookup: None,
+            process: None,
+            network: None,
             started_at: time::OffsetDateTime::now_utc(),
             request_version,
             response_version: None,
@@ -33,11 +134,15 @@ impl CaptureMeta {
             response_headers_after: None,
             request_size_known: true,
             response_size_known: false,
+            tools: String::new(),
+            websocket: None,
+            grpc: None,
         }
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     pub id: u64,
     pub updated: u64,
@@ -51,8 +156,12 @@ pub struct Session {
     pub content_type: String,
     pub req_headers: Vec<(String, String)>,
     pub resp_headers: Vec<(String, String)>,
+    // The archive stores these three blocks separately to avoid JSON expansion.
+    #[serde(skip)]
     pub req_body: Vec<u8>,
+    #[serde(skip)]
     pub req_display: String,
+    #[serde(skip)]
     pub resp_display: String,
     pub req_truncated: bool,
     pub resp_truncated: bool,
@@ -63,8 +172,23 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn body_bytes(&self, response: bool) -> Option<&[u8]> {
+        let data = if response {
+            self.capture
+                .raw_response
+                .as_ref()
+                .map(|r| r.bytes.as_slice())
+                .or_else(|| self.capture.grpc.as_ref().map(|g| g.response.as_slice()))?
+        } else {
+            self.req_body.as_slice()
+        };
+        (!data.is_empty()).then_some(data)
+    }
+
     fn heap_bytes(&self) -> usize {
         let strings = [
+            &self.capture.notes,
+            &self.capture.tools,
             &self.scheme,
             &self.method,
             &self.host,
@@ -86,6 +210,27 @@ impl Session {
                     .sum::<usize>()
         };
         strings_size
+            + self
+                .capture
+                .raw_response
+                .as_ref()
+                .map_or(0, |r| allocation_cost(r.bytes.capacity()))
+            + self
+                .capture
+                .process
+                .as_ref()
+                .map_or(0, |p| allocation_cost(p.name.capacity()))
+            + self
+                .capture
+                .websocket
+                .as_deref()
+                .map_or(0, WebSocketLog::heap_bytes)
+            + self.capture.grpc.as_deref().map_or(0, |grpc| {
+                allocation_cost(size_of::<crate::grpc::Capture>())
+                    + allocation_cost(grpc.response.capacity())
+                    + header_bytes(&grpc.request_trailers)
+                    + header_bytes(&grpc.trailers)
+            })
             + header_bytes(&self.req_headers)
             + header_bytes(&self.resp_headers)
             + allocation_cost(self.req_body.capacity())
@@ -95,13 +240,46 @@ impl Session {
         if !self.error.is_empty() && self.status == 0 {
             return "ERR".to_string();
         }
+        if self.is_stream() && self.duration.is_some() {
+            return "已结束".into();
+        }
         if self.status == 0 {
             return "...".to_string();
         }
         self.status.to_string()
     }
 
+    pub fn is_stream(&self) -> bool {
+        matches!(self.scheme.as_str(), "tcp" | "udp")
+    }
+
+    pub fn is_grpc(&self) -> bool {
+        self.capture.grpc.is_some() || self.has_type(crate::grpc::is_rpc_content_type)
+    }
+
+    pub fn is_grpc_web(&self) -> bool {
+        self.has_type(crate::grpc::is_web_content_type)
+    }
+
+    fn has_type(&self, matches: fn(&str) -> bool) -> bool {
+        matches(&self.content_type)
+            || header_value(&self.req_headers, "content-type").is_some_and(matches)
+            || header_value(&self.resp_headers, "content-type").is_some_and(matches)
+    }
+
+    pub fn grpc_status(&self) -> Option<u32> {
+        let status = crate::grpc::status(self)?;
+        self.is_grpc().then_some(status)
+    }
+
+    pub fn has_error(&self) -> bool {
+        !self.error.is_empty() || self.grpc_status().is_some_and(|code| code != 0)
+    }
+
     pub fn request_raw(&self) -> String {
+        if self.is_stream() {
+            return String::new();
+        }
         let mut out = format!(
             "{} {} {:?}\n",
             self.method, self.path, self.capture.request_version
@@ -138,6 +316,15 @@ impl Session {
     }
 
     pub fn curl(&self) -> Result<String, String> {
+        if self.is_grpc() {
+            return Err("gRPC 会话不支持复制为普通 HTTP 命令。".into());
+        }
+        if self.is_stream() {
+            return Err("端口转发没有可复制的 HTTP 请求。".into());
+        }
+        if self.status == 101 {
+            return Err("WebSocket 会话不支持复制为普通 HTTP 命令。".into());
+        }
         if self.method == "CONNECT" {
             return Err("这条隧道记录没有可复制的 HTTP 请求。".into());
         }
@@ -197,8 +384,17 @@ impl Session {
 
 #[derive(Clone)]
 pub struct Summary {
+    pub grpc: bool,
+    pub grpc_status: Option<u32>,
+    pub request_version: http::Version,
+    pub process: Option<crate::process::ClientProcess>,
+    pub network: Option<NetworkTiming>,
+    pub started_at: time::OffsetDateTime,
+    pub request_ready_after: Duration,
+    pub response_headers_after: Option<Duration>,
     pub id: u64,
     pub updated: u64,
+    pub scheme: String,
     pub method: String,
     pub status: u16,
     pub has_error: bool,
@@ -211,8 +407,18 @@ pub struct Summary {
 
 #[derive(Clone)]
 pub struct Detail {
+    pub notes: String,
+    pub raw_request: Vec<u8>,
+    pub raw_response: Option<RawResponse>,
+    pub finished: bool,
+    pub grpc: Option<Box<crate::grpc::Exchange>>,
+    pub stream: bool,
+    pub editable: bool,
+    pub process: Option<crate::process::ClientProcess>,
     pub id: u64,
     pub updated: u64,
+    pub tools: String,
+    pub websocket: Option<Box<WebSocketLog>>,
     pub title: String,
     pub meta: String,
     pub timing: String,
@@ -227,6 +433,7 @@ pub struct Detail {
 }
 
 struct Inner {
+    tab: u64,
     sessions: VecDeque<Session>,
     heap_bytes: usize,
     budget: usize,
@@ -266,6 +473,11 @@ impl Inner {
 }
 
 pub struct Store {
+    pub(crate) mirror: crate::proxy::mirror::Mirror,
+    pub(crate) dns: crate::dns::Overrides,
+    pub(crate) processes: crate::process::Settings,
+    pub(crate) ws: crate::ws_edit::Broker,
+    pub(crate) rpc_breaks: crate::grpc::pause::Broker,
     inner: Mutex<Inner>,
     generation: AtomicU64,
 }
@@ -277,7 +489,13 @@ impl Store {
 
     fn with_budget(budget: usize) -> Self {
         Self {
+            mirror: Default::default(),
+            dns: Default::default(),
+            processes: Default::default(),
+            ws: Default::default(),
+            rpc_breaks: Default::default(),
             inner: Mutex::new(Inner {
+                tab: 0,
                 sessions: VecDeque::new(),
                 heap_bytes: 0,
                 budget,
@@ -318,6 +536,7 @@ impl Store {
         let id = inner.next_id;
         inner.next_id += 1;
         session.id = id;
+        session.capture.tab = inner.tab;
         session.updated = inner.revision;
         inner.revision += 1;
         inner.heap_bytes += heap;
@@ -353,6 +572,8 @@ impl Store {
 
     pub fn clear(&self) {
         let mut inner = self.inner.lock();
+        self.ws.clear();
+        self.rpc_breaks.release(|_| true);
         inner.sessions = VecDeque::new();
         inner.heap_bytes = 0;
         drop(inner);
@@ -373,7 +594,13 @@ impl Store {
     }
 
     pub fn detail(&self, id: u64) -> Option<Detail> {
-        self.inspect(id, detail_of)
+        let mut detail = self.inspect(id, detail_of)?;
+        // Decoding Base64 and HTTP content encoding can be expensive. Never
+        // stall active connections while inspecting a gRPC-Web stream.
+        if let Some(rpc) = &mut detail.grpc {
+            rpc.unpack_web();
+        }
+        Some(detail)
     }
 
     pub(crate) fn inspect<R>(&self, id: u64, read: impl FnOnce(&Session) -> R) -> Option<R> {
@@ -394,38 +621,107 @@ impl Default for Store {
 }
 
 fn summary_of(session: &Session) -> Summary {
+    let grpc_status = session.grpc_status();
     Summary {
+        grpc: session.is_grpc(),
+        grpc_status,
+        request_version: session.capture.request_version,
+        process: session.capture.process.clone(),
+        network: session.capture.network,
+        started_at: session.capture.started_at,
+        request_ready_after: session.capture.request_ready_after,
+        response_headers_after: session.capture.response_headers_after,
         id: session.id,
         updated: session.updated,
+        scheme: session.scheme.clone(),
         method: session.method.clone(),
         status: session.status,
-        has_error: !session.error.is_empty(),
+        has_error: !session.error.is_empty() || grpc_status.is_some_and(|code| code != 0),
         host: session.host.clone(),
         path: session.path.clone(),
-        content_type: short_type(&session.content_type),
-        resp_size: session.resp_size,
+        content_type: if session.is_grpc_web() {
+            "grpc-web".into()
+        } else {
+            short_type(&session.content_type)
+        },
+        resp_size: session
+            .capture
+            .websocket
+            .as_ref()
+            .map_or(session.resp_size, |ws| ws.received),
         duration: session.duration,
     }
 }
 
 fn detail_of(session: &Session) -> Detail {
-    let meta = format!(
-        "{}  ·  请求 {}  ·  响应 {}  ·  {}  ·  {}",
+    let grpc = session.is_grpc();
+    // Frame payloads aren't HTTP bodies. Keep the handshake's HTTP sizes at
+    // zero (e.g. for HAR) and show the retained capture's byte counts here.
+    let (sent, received, protocol) = match &session.capture.websocket {
+        Some(ws) => (
+            format!("发送 {}", format_bytes(ws.sent)),
+            format!("接收 {}", format_bytes(ws.received)),
+            if session.scheme == "https" {
+                "WSS"
+            } else {
+                "WS"
+            },
+        ),
+        None if session.is_stream() => (
+            format!("发送 {}", format_bytes(session.req_size)),
+            format!("接收 {}", format_bytes(session.resp_size)),
+            session.method.as_str(),
+        ),
+        None => (
+            format!("请求 {}", format_bytes(session.req_size)),
+            format!("响应 {}", format_bytes(session.resp_size)),
+            if session.scheme == "https" {
+                "HTTPS"
+            } else {
+                "HTTP"
+            },
+        ),
+    };
+    let mut meta = format!(
+        "{}  ·  {sent}  ·  {received}  ·  {}  ·  {protocol}",
         session.status_text(),
-        format_bytes(session.req_size),
-        format_bytes(session.resp_size),
         session
             .duration
             .map_or_else(|| "进行中".into(), |d| format_duration(Some(d))),
-        if session.scheme == "https" {
-            "HTTPS"
-        } else {
-            "HTTP"
-        }
     );
+    if !session.is_stream() {
+        let version = session.capture.request_version;
+        if session.is_grpc_web() {
+            meta.push_str("  ·  gRPC-Web");
+        } else if grpc {
+            meta.push_str("  ·  gRPC");
+        }
+        meta.push_str(&format!("  ·  {version:?}"));
+        if let Some(upstream) = session.capture.response_version.filter(|v| *v != version) {
+            meta.push_str(&format!(" → {upstream:?}"));
+        }
+    }
     Detail {
+        notes: session.capture.notes.clone(),
+        raw_request: if grpc || session.is_stream() {
+            Vec::new()
+        } else {
+            session.req_body.clone()
+        },
+        raw_response: session.capture.raw_response.clone(),
+        finished: session.duration.is_some(),
+        grpc: grpc.then(|| Box::new(crate::grpc::Exchange::new(session))),
+        stream: session.is_stream(),
+        editable: !session.is_stream()
+            && !grpc
+            && session.status != 101
+            && session.method != "CONNECT"
+            && session.content_type != "websocket",
+        process: session.capture.process.clone(),
         id: session.id,
         updated: session.updated,
+        tools: session.capture.tools.clone(),
+        websocket: session.capture.websocket.clone(),
         title: format!("{} {}", session.method, session.url),
         meta,
         timing: timing_of(session),
@@ -454,6 +750,25 @@ fn timing_of(session: &Session) -> String {
         text.push_str(&format!("\nCONNECT 建连至失败  {duration}"));
         return text;
     }
+    if let Some(lookup) = meta.process_lookup {
+        let scope = if session.is_stream() {
+            "已计入连接时长"
+        } else {
+            "已计入请求准备"
+        };
+        text.push_str(&format!("\n进程查询  {}（{scope}）", elapsed(lookup)));
+    }
+    if session.is_stream() {
+        let first = meta
+            .response_headers_after
+            .map_or_else(|| "尚未收到".into(), elapsed);
+        let total = session.duration.map_or_else(|| "进行中".into(), elapsed);
+        return format!("{text}\n首次收到数据  {first}\n连接时长  {total}");
+    }
+    if let Some(net) = meta.network {
+        text.push_str(&timing::description(session, net));
+        return text;
+    }
     let ready = meta.request_ready_after;
     let (wait, receive) = match meta.response_headers_after {
         Some(headers) => {
@@ -475,8 +790,13 @@ fn timing_of(session: &Session) -> String {
             (wait, "尚未开始".into())
         }
     };
+    let transfer = if meta.websocket.is_some() {
+        "WebSocket 连接"
+    } else {
+        "响应传输"
+    };
     text.push_str(&format!(
-        "\n请求准备  {}\n等待上游响应头  {wait}\n响应传输  {receive}",
+        "\n请求准备  {}\n等待上游响应头  {wait}\n{transfer}  {receive}",
         elapsed(ready)
     ));
     text
@@ -496,7 +816,9 @@ pub fn format_duration(duration: Option<Duration>) -> String {
     let Some(duration) = duration else {
         return String::new();
     };
-    if duration.as_secs() == 0 {
+    if !duration.is_zero() && duration.as_millis() == 0 {
+        "<1 ms".into()
+    } else if duration.as_secs() == 0 {
         format!("{} ms", duration.as_millis())
     } else {
         format!("{:.1} s", duration.as_secs_f64())
@@ -518,11 +840,8 @@ pub fn decode_for_display(headers: &[(String, String)], body: &[u8]) -> String {
     let show_json = content_type.to_ascii_lowercase().contains("json") || looks_json(&decoded);
     if show_json {
         if let Ok(value) = serde_json::from_slice::<Value>(trim_ascii(&decoded)) {
-            let mut pretty = PrettyBuffer(Vec::new());
-            if serde_json::to_writer_pretty(&mut pretty, &value).is_ok() {
-                if let Ok(text) = String::from_utf8(pretty.0) {
-                    return text;
-                }
+            if let Some(text) = pretty_json(&value) {
+                return text;
             }
         }
     }
@@ -534,6 +853,12 @@ pub fn decode_for_display(headers: &[(String, String)], body: &[u8]) -> String {
 
 // Deeply nested compact JSON can expand far beyond the capture limit when
 // indented. If that happens, keep the original complete text for inspection.
+pub(crate) fn pretty_json(value: &Value) -> Option<String> {
+    let mut pretty = PrettyBuffer(Vec::new());
+    serde_json::to_writer_pretty(&mut pretty, value).ok()?;
+    String::from_utf8(pretty.0).ok()
+}
+
 struct PrettyBuffer(Vec<u8>);
 
 impl Write for PrettyBuffer {
@@ -553,7 +878,7 @@ impl Write for PrettyBuffer {
     }
 }
 
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -581,7 +906,7 @@ fn decode_encodings(encoding: Option<&str>, body: &[u8]) -> Vec<u8> {
     data
 }
 
-fn decode_one(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_one(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
     match encoding.to_ascii_lowercase().as_str() {
         "gzip" | "x-gzip" => read_limited(GzDecoder::new(data)),
         "deflate" => {
@@ -621,7 +946,7 @@ fn trim_ascii(body: &[u8]) -> &[u8] {
     &body[start..end]
 }
 
-fn hex_dump(data: &[u8]) -> String {
+pub(crate) fn hex_dump(data: &[u8]) -> String {
     let shown = data.len().min(1024);
     let mut out = String::from("[binary]\n");
     for (row, chunk) in data[..shown].chunks(16).enumerate() {
@@ -669,8 +994,64 @@ fn escape_quote(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_status_prefers_trailers_and_handles_trailers_only() {
+        let mut rpc = sample("POST", "rpc.test", "/svc/Call", "https://rpc.test/svc/Call");
+        rpc.capture.request_version = http::Version::HTTP_2;
+        rpc.req_headers = vec![("Content-Type".into(), "application/grpc+proto".into())];
+        rpc.resp_headers = vec![
+            ("grpc-status".into(), "7".into()),
+            ("grpc-message".into(), "%E6%8B%92%E7%BB%9D%20a+b".into()),
+        ];
+        rpc.status = 200;
+        assert!(rpc.curl().is_err());
+        let detail = detail_of(&rpc);
+        assert!(!detail.editable);
+        let grpc = detail.grpc.unwrap();
+        assert_eq!(grpc.status, Some(7));
+        assert_eq!(grpc.message, "拒绝 a+b");
+        let store = Store::new();
+        let id = store.begin(rpc).unwrap();
+        let filtered = store.filtered("error:true grpc:true grpcstatus:7");
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].grpc && filtered[0].has_error);
+        assert_eq!(filtered[0].grpc_status, Some(7));
+        store.finish(id, |s| {
+            s.capture.grpc = Some(Box::new(crate::grpc::Capture {
+                trailers: vec![("Grpc-Status".into(), "0".into())],
+                ..Default::default()
+            }));
+        });
+        assert_eq!(store.filtered("grpcstatus:0 error:false")[0].id, id);
+        store.finish(id, |s| {
+            s.capture.grpc.as_mut().unwrap().trailers[0].1 = "+0".into()
+        });
+        assert!(store.filtered("grpcstatus:0").is_empty());
+        assert!(store.detail(id).unwrap().grpc.unwrap().invalid_status);
+    }
+
+    #[test]
+    fn grpc_response_and_trailer_capacity_count_toward_the_session_budget() {
+        let store = Store::with_budget(8192);
+        for reserve_response in [false, true] {
+            let mut rpc = sample("POST", "rpc.test", "/", "http://rpc.test/");
+            rpc.capture.grpc = Some(Box::default());
+            let id = store.begin(rpc).unwrap();
+            store.finish(id, |s| {
+                let grpc = s.capture.grpc.as_mut().unwrap();
+                if reserve_response {
+                    grpc.response.reserve(8192);
+                } else {
+                    grpc.request_trailers
+                        .push(("x".into(), String::with_capacity(8192)));
+                }
+            });
+            assert!(store.detail(id).is_none());
+        }
+    }
 
     #[test]
     fn pretty_prints_json() {
@@ -809,6 +1190,24 @@ mod tests {
     }
 
     #[test]
+    fn filters_on_applied_network_tools_and_completed_duration() {
+        let store = Store::new();
+        let mut request = sample("GET", "x", "/", "http://x/");
+        request.capture.tools = "延迟 500 ms".into();
+        let id = store.begin(request).unwrap();
+        store.begin(sample("GET", "y", "/", "http://y/")).unwrap();
+        assert_eq!(store.filtered("tools:true").len(), 1);
+        assert!(store.filtered("minms:0").is_empty());
+        store.finish(id, |s| s.duration = Some(Duration::from_millis(500)));
+        assert_eq!(store.filtered("tools:TRUE minms:500")[0].id, id);
+        assert_eq!(store.filtered("-tools:true").len(), 1);
+        assert!(store.filtered("minms:501").is_empty());
+        assert!(store.filtered("-minms:-1").is_empty());
+        assert!(store.filtered("-tools:yes").is_empty());
+        assert_eq!(format_duration(Some(Duration::from_micros(1))), "<1 ms");
+    }
+
+    #[test]
     fn combines_fields_keywords_and_exclusions() {
         let store = Store::new();
         let mut request = sample(
@@ -938,7 +1337,93 @@ mod tests {
         assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 0);
     }
 
-    fn sample(method: &str, host: &str, path: &str, url: &str) -> Session {
+    #[test]
+    fn network_and_process_roundtrip_while_har_omits_client_identity_and_raw_streams() {
+        let live = Store::new();
+        let mut s = sample(
+            "POST",
+            "example.test",
+            "/items",
+            "https://example.test/items",
+        );
+        s.scheme = "https".into();
+        s.status = 200;
+        s.capture.response_version = Some(http::Version::HTTP_2);
+        s.capture.started_at = time::OffsetDateTime::UNIX_EPOCH;
+        s.capture.process = Some(crate::process::ClientProcess {
+            name: "Private Browser".into(),
+            pid: 12591,
+        });
+        let ms = Duration::from_millis;
+        let network = NetworkTiming {
+            remote: Some("127.0.0.1:4343".parse().unwrap()),
+            reused: Some(false),
+            before: ms(9),
+            dns: Some(ms(2)),
+            tcp: Some(ms(5)),
+            tls: Some(ms(7)),
+            send: Some(ms(4)),
+            first_data_after: Some(ms(49)),
+        };
+        s.capture.network = Some(network);
+        s.capture.request_ready_after = ms(3);
+        s.capture.response_headers_after = Some(ms(45));
+        s.duration = Some(ms(63));
+        let id = live.begin(s).unwrap();
+        let mut stream = sample("UDP", "localhost:8080", "/", "udp://localhost:8080/");
+        stream.scheme = "udp".into();
+        stream.duration = Some(ms(12));
+        let raw_id = live.begin(stream).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scoped.tcpshow");
+        assert_eq!(live.save_archive(&[id, raw_id], &path).unwrap(), 2);
+        let loaded = Store::open_archive(&path).unwrap();
+        assert_eq!(
+            loaded.filtered("process:browser pid:12591")[0].network,
+            Some(network)
+        );
+        assert_eq!(loaded.filtered("-process:*")[0].scheme, "udp");
+        assert!(loaded.filtered("pid:1259").is_empty());
+        let stream = loaded.detail(raw_id).unwrap();
+        assert!(stream.stream && !stream.editable && stream.meta.contains("UDP"));
+        assert!(!stream.req_head.contains("HTTP"));
+        assert!(loaded.inspect(raw_id, |s| s.curl().is_err()).unwrap());
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            crate::har::write(&loaded, &[id, raw_id], &mut buf).unwrap(),
+            1
+        );
+        let raw = std::str::from_utf8(&buf).unwrap();
+        for forbidden in ["12591", "Private Browser", "127.0.0.1", "UDP"] {
+            assert!(!raw.contains(forbidden));
+        }
+        let har: Value = serde_json::from_slice(&buf).unwrap();
+        let entry = &har["log"]["entries"][0];
+        let timings = &entry["timings"];
+        assert_eq!(entry["time"], 63.);
+        assert_eq!(timings["blocked"], 12.);
+        assert_eq!(timings["dns"], 2.);
+        assert_eq!(timings["connect"], 12.);
+        assert_eq!(timings["ssl"], 7.);
+        assert_eq!(timings["send"], 4.);
+        assert_eq!(timings["wait"], 15.);
+        assert_eq!(timings["receive"], 18.);
+        let har = dir.path().join("shared.har");
+        std::fs::write(&har, &buf).unwrap();
+        let imported = crate::har::read(&har).unwrap();
+        let net = imported.filtered("")[0].network.unwrap();
+        assert_eq!(net.tcp, Some(ms(5)));
+        assert_eq!(net.tls, Some(ms(7)));
+        assert_eq!(net.setup(), ms(14));
+        assert!(imported
+            .detail(1)
+            .unwrap()
+            .timing
+            .contains("等待响应头  15.00 ms"));
+    }
+
+    pub(crate) fn sample(method: &str, host: &str, path: &str, url: &str) -> Session {
         Session {
             id: 0,
             updated: 0,

@@ -361,6 +361,7 @@ impl TcpShowApp {
             }
             if ui.button("查看抓包会话").clicked() {
                 self.connection.open = false;
+                self.show_live();
                 self.sync_view();
             }
         }

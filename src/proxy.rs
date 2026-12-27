@@ -1,3 +1,30 @@
+#[cfg(test)]
+mod breakpoint_tests;
+#[cfg(test)]
+mod dns_tests;
+#[cfg(test)]
+mod http2_tests;
+mod intercept;
+pub(crate) mod listeners;
+pub(crate) mod mirror;
+mod rpc_pause;
+mod server;
+pub(crate) mod socks;
+mod streaming;
+mod timing;
+pub use listeners::Listeners;
+pub(crate) use timing::RepeatClient;
+#[cfg(test)]
+mod policy_tests;
+#[cfg(test)]
+mod rule_tests;
+mod tools;
+mod websocket;
+#[cfg(test)]
+mod ws_edit_tests;
+pub use tools::{Effects, NetworkTools};
+use tools::{Paced, UploadDelay};
+
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,10 +60,12 @@ const BUFFER_CAP: usize = 8 * 1024 * 1024;
 
 type DynErr = Box<dyn std::error::Error + Send + Sync>;
 type OutBody = http_body_util::combinators::BoxBody<Bytes, DynErr>;
-type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+type Connector = hyper_rustls::HttpsConnector<timing::Tcp>;
 type HttpClient = Client<Connector, OutBody>;
 
 pub struct ProxyHandle {
+    pub(crate) listeners: Listeners,
+    pub(crate) socks: socks::Socks,
     addr: String,
     shutdown: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
@@ -45,13 +74,19 @@ pub struct ProxyHandle {
 }
 
 impl ProxyHandle {
-    pub fn start(addr: &str, ca: Option<Arc<Ca>>, store: Arc<Store>) -> anyhow::Result<Self> {
+    pub fn start(
+        addr: &str,
+        ca: Option<Arc<Ca>>,
+        store: Arc<Store>,
+        tools: watch::Receiver<NetworkTools>,
+        rules: crate::rules::Runtime,
+    ) -> anyhow::Result<Self> {
         install_crypto();
         let tls = ClientConfig::builder()
             .with_native_roots()
             .context("无法读取系统信任的上游证书")?
             .with_no_client_auth();
-        Self::start_with_tls(addr, ca, store, tls)
+        Self::start_with_tls(addr, ca, store, tls, tools, rules)
     }
 
     fn start_with_tls(
@@ -59,7 +94,11 @@ impl ProxyHandle {
         ca: Option<Arc<Ca>>,
         store: Arc<Store>,
         tls: ClientConfig,
+        tools: watch::Receiver<NetworkTools>,
+        rules: crate::rules::Runtime,
     ) -> anyhow::Result<Self> {
+        let (listeners, listener_runner) = Listeners::new();
+        let (socks, socks_runner) = socks::Socks::new();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let running = Arc::new(AtomicBool::new(false));
@@ -99,12 +138,19 @@ impl ProxyHandle {
                     let _ = ready_tx.send(Ok(bound));
                     let listen_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
                     let state = State {
-                        client: build_client(tls),
+                        source: Default::default(),
+                        dns: store.dns.clone(),
+                        clients: Clients::new(tls),
+                        socks_label: None,
                         ca,
                         store,
                         listen_port,
                         peers: listener_peers,
+                        tools,
+                        rules,
                     };
+                    tokio::spawn(listener_runner.run(state.clone()));
+                    tokio::spawn(socks_runner.run(state.clone()));
                     if let Err(err) = serve(listener, state, shutdown_rx).await {
                         eprintln!("TcpShow: 代理退出: {err}");
                     }
@@ -115,6 +161,8 @@ impl ProxyHandle {
         let bound = ready_rx.recv().context("代理线程没有返回监听地址")??;
         Ok(Self {
             addr: bound,
+            listeners,
+            socks,
             shutdown,
             thread: Some(thread),
             running,
@@ -156,11 +204,16 @@ impl Drop for ProxyHandle {
 
 #[derive(Clone)]
 struct State {
-    client: HttpClient,
+    source: crate::process::Source,
+    dns: crate::dns::Overrides,
+    clients: Clients,
+    socks_label: Option<&'static str>,
+    rules: crate::rules::Runtime,
     ca: Option<Arc<Ca>>,
     store: Arc<Store>,
     listen_port: u16,
     peers: Arc<Peers>,
+    tools: watch::Receiver<NetworkTools>,
 }
 
 async fn serve(
@@ -191,19 +244,17 @@ async fn serve(
 
 async fn serve_connection(
     stream: tokio::net::TcpStream,
-    state: State,
+    mut state: State,
     peer: Option<PhoneConnection>,
 ) {
+    if let (Ok(remote), Ok(local)) = (stream.peer_addr(), stream.local_addr()) {
+        state.source = crate::process::Source::new(remote, local);
+    }
     let service = service_fn(move |req| {
         let state = state.clone();
         async move { Ok::<_, std::convert::Infallible>(state.handle(req, peer).await) }
     });
-    let connection = http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades();
-    if let Err(err) = connection.await {
+    if let Err(err) = server::serve(stream, server::Protocol::Plain, service).await {
         let text = err.to_string();
         if !text.contains("connection closed") && !text.contains("reset") {
             eprintln!("TcpShow: 连接结束: {text}");
@@ -277,17 +328,24 @@ impl State {
         let Some(authority) = authority else {
             return text_response(StatusCode::BAD_REQUEST, "CONNECT 需要有效的目标主机和端口");
         };
-        let hostport = authority.to_string();
+        let authority = authority.clone();
         self.peers.record(peer, PhoneEvent::Proxy);
         let started = Instant::now();
         let capture = CaptureMeta::new(req.version());
         let state = self.clone();
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
-                Ok(upgraded) => state.mitm(upgraded, hostport, peer, started, capture).await,
-                Err(err) => {
-                    state.fail_connect(&hostport, format!("连接升级失败: {err}"), started, capture)
+                Ok(upgraded) => {
+                    state
+                        .mitm(upgraded, authority, peer, started, capture)
+                        .await
                 }
+                Err(err) => state.fail_connect(
+                    authority.as_str(),
+                    format!("连接升级失败: {err}"),
+                    started,
+                    capture,
+                ),
             }
         });
         Response::builder()
@@ -299,64 +357,91 @@ impl State {
     async fn mitm(
         &self,
         upgraded: Upgraded,
-        hostport: String,
+        authority: http::uri::Authority,
         peer: Option<PhoneConnection>,
         started: Instant,
         capture: CaptureMeta,
     ) {
-        let host = host_only(&hostport);
-        let Some(ca) = self.ca.clone() else {
-            self.fail_connect(&hostport, "证书未生成".into(), started, capture);
+        use tokio::io::AsyncBufReadExt;
+        let hostport = authority.as_str();
+        let Some(mut stream) = self.tls_or_websocket(upgraded, hostport).await else {
             return;
         };
-        let mut config = rustls::ServerConfig::builder()
+        // Insecure gRPC clients can send the h2c preface through CONNECT.
+        // The HTTP/2 driver validates the whole preface before any routing.
+        if matches!(stream.fill_buf().await, Ok([b'P', ..])) {
+            self.tunnel(stream, server::Protocol::Http2, authority, peer, false)
+                .await;
+            return;
+        }
+        let host = host_only(hostport);
+        let Some(ca) = self.ca.clone() else {
+            self.fail_connect(hostport, "证书未生成".into(), started, capture);
+            return;
+        };
+        let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(HostResolver {
-                ca,
-                host: host.clone(),
-            }));
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(config));
-        let tls = match acceptor.accept(TokioIo::new(upgraded)).await {
+            .with_cert_resolver(Arc::new(HostResolver { ca, host }));
+        let acceptor = server::acceptor(config);
+        let tls = match acceptor.accept(stream).await {
             Ok(tls) => tls,
             Err(err) => {
                 self.peers
                     .record(peer, PhoneEvent::TlsFailed(&err.to_string()));
-                self.fail_connect(&hostport, format!("TLS 握手失败: {err}"), started, capture);
+                self.fail_connect(hostport, format!("TLS 握手失败: {err}"), started, capture);
                 return;
             }
         };
+        let protocol = server::negotiated(&tls);
+        self.tunnel(tls, protocol, authority, peer, true).await;
+    }
+
+    async fn tunnel<I>(
+        &self,
+        stream: I,
+        protocol: server::Protocol,
+        authority: http::uri::Authority,
+        peer: Option<PhoneConnection>,
+        secure: bool,
+    ) where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let state = self.clone();
-        let check_tunnel = is_check_host(&host);
-        let service = service_fn(move |req| {
+        let check_tunnel = is_check_host(authority.host());
+        let service = service_fn(move |mut req: Request<Incoming>| {
             let state = state.clone();
-            let hostport = hostport.clone();
+            let authority = authority.clone();
             async move {
-                state.peers.record(peer, PhoneEvent::Https);
-                if check_tunnel {
-                    return Ok(check_response(req.method(), req.uri(), true));
+                if secure {
+                    state.peers.record(peer, PhoneEvent::Https);
                 }
-                if is_check_request(req.uri(), req.headers()) {
+                if !check_tunnel && is_check_request(req.uri(), req.headers()) {
                     return Ok(text_response(
                         StatusCode::MISDIRECTED_REQUEST,
-                        "测试地址与 HTTPS 隧道目标不一致",
+                        "测试地址与 CONNECT 隧道目标不一致",
                     ));
                 }
-                let req = rewrite_https(req, &hostport);
-                Ok::<_, std::convert::Infallible>(state.forward(req, true).await)
+                if let Err(status) = server::tunnel_uri(&mut req, &authority, secure) {
+                    return Ok(text_response(status, "请求与 CONNECT 隧道目标不一致"));
+                }
+                if check_tunnel {
+                    return Ok(check_response(req.method(), req.uri(), secure));
+                }
+                Ok::<_, std::convert::Infallible>(state.forward(req, secure).await)
             }
         });
-        let io = TokioIo::new(tls);
-        let _ = http1::Builder::new()
-            .preserve_header_case(true)
-            .title_case_headers(true)
-            .serve_connection(io, service)
-            .await;
+        let _ = server::serve(stream, protocol, service).await;
     }
 
     fn fail_connect(&self, hostport: &str, error: String, started: Instant, capture: CaptureMeta) {
         let host = host_only(hostport);
         if is_check_host(&host) {
+            return;
+        }
+        if !format!("https://{hostport}/")
+            .parse()
+            .is_ok_and(|uri| self.rules.snapshot().should_record(&uri))
+        {
             return;
         }
         let _ = self.store.begin(Session {
@@ -384,27 +469,158 @@ impl State {
         });
     }
 
-    async fn forward(&self, req: Request<Incoming>, mitm: bool) -> Response<OutBody> {
+    // Check the original URL before a request body, rewrite or upgrade can reach
+    // the destination. A recording exclusion never bypasses an active block.
+    async fn block(&self, req: &Request<Incoming>, uri: &Uri, record: bool) -> Response<OutBody> {
+        let message = "TcpShow 已根据拦截列表阻止本次请求";
+        let response = text_response(StatusCode::FORBIDDEN, message);
+        if record && self.store.recording() {
+            let mut capture = CaptureMeta::new(req.version());
+            self.source.associate(&self.store, uri, &mut capture).await;
+            capture.tools = "拦截列表".into();
+            let duration = capture.process_lookup.unwrap_or_default();
+            capture.request_ready_after = duration;
+            capture.response_headers_after = Some(duration);
+            capture.response_size_known = true;
+            let size = req.body().size_hint().exact();
+            capture.request_size_known = size.is_some();
+            let _ = self.store.begin(Session {
+                id: 0,
+                updated: 0,
+                capture,
+                scheme: uri.scheme_str().unwrap_or("http").into(),
+                method: req.method().to_string(),
+                host: display_host(uri),
+                path: path_of(uri),
+                url: uri.to_string(),
+                status: 403,
+                content_type: "text/plain".into(),
+                req_headers: pretty_headers(req.headers()),
+                resp_headers: pretty_headers(response.headers()),
+                req_body: Vec::new(),
+                req_display: String::new(),
+                resp_display: message.into(),
+                req_truncated: size != Some(0),
+                resp_truncated: false,
+                req_size: size.unwrap_or(0),
+                resp_size: message.len() as u64,
+                duration: Some(duration),
+                error: String::new(),
+            });
+        }
+        response
+    }
+
+    async fn forward(&self, mut req: Request<Incoming>, mitm: bool) -> Response<OutBody> {
+        if websocket::is_upgrade(&req) {
+            return self.websocket(req, mitm).await;
+        }
         let started = Instant::now();
         let mut capture = CaptureMeta::new(req.version());
-        let (parts, body) = req.into_parts();
-        let method = parts.method.clone();
-        let uri = match absolute_uri(&parts.uri, &parts.headers, mitm) {
+        let uri = match absolute_uri(req.uri(), req.headers(), mitm) {
             Ok(uri) => uri,
             Err(err) => return text_response(StatusCode::BAD_REQUEST, &err),
         };
-        let loaded = match read_limited(body, BUFFER_CAP).await {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                return text_response(StatusCode::BAD_REQUEST, &format!("读取请求失败: {err}"))
+        let h2 = req.version() == http::Version::HTTP_2;
+        if h2 {
+            if let Err(err) = server::normalize(req.headers_mut(), &uri) {
+                return text_response(StatusCode::BAD_REQUEST, err);
+            }
+        }
+        let config = self.rules.snapshot();
+        let record = config.should_record(&uri);
+        if config.blocked(&uri) {
+            return self.block(&req, &uri, record).await;
+        }
+        let (parts, body) = req.into_parts();
+        let downstream_head = parts.method == Method::HEAD;
+        let effects = self.tools.borrow().matching(&uri);
+        // An ordinary Map Local response has no upstream reader to drive
+        // the upload observer. Keep the existing bounded request preview.
+        let stream_h2 = h2
+            && !body.is_end_stream()
+            && !matches!(parts.method, Method::GET | Method::HEAD)
+            && config
+                .matches(crate::rules::Kind::Local, &uri)
+                .next()
+                .is_none();
+        let mut flow = intercept::Flow::new(self, uri.clone(), effects, config);
+        if let Some(label) = self.socks_label {
+            flow.notes.push(label.into());
+        }
+        let native_rpc = crate::grpc::is_grpc(&parts.headers);
+        let grpc = native_rpc || crate::grpc::is_web(&parts.headers);
+        let rpc_route = if grpc && record && self.store.recording() {
+            self.store.rpc_breaks.route(&flow.original)
+        } else {
+            None
+        };
+        if grpc {
+            capture.grpc = Some(Box::default());
+            if rpc_route.is_some() {
+                flow.notes.push("RPC 消息断点".into());
+            } else if flow.needs_body(false) || flow.needs_body(true) {
+                flow.notes.push("gRPC 流式转发 · HTTP 断点正文只读".into());
+            }
+        }
+        // A bidirectional RPC may wait for the first response before sending
+        // message two. Never pre-read a native gRPC body, even at a breakpoint.
+        let mut loaded = if grpc || (stream_h2 && !flow.needs_body(false)) {
+            Loaded::Streaming(body)
+        } else {
+            match read_limited(body, BUFFER_CAP).await {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    return text_response(StatusCode::BAD_REQUEST, &format!("读取请求失败: {err}"))
+                }
             }
         };
+        let original_body = flow.request_body(&loaded, &parts.headers);
+        let mut msg = crate::breakpoints::Message {
+            method: parts.method,
+            uri,
+            status: None,
+            headers: parts.headers,
+            body: original_body.clone(),
+        };
+        let mut route = flow.route(&mut msg).await;
+        let dns = self.dns.snapshot();
+        if let Ok(intercept::Route::Direct(target)) = &route {
+            if let Some(note) = dns.note(target) {
+                flow.notes.push(note);
+                if intercept::resolved_loopback(target, self.listen_port, &dns) {
+                    route = Err("自定义 DNS 目标指向 TcpShow 主代理".into());
+                }
+            }
+        }
+        if original_body != msg.body {
+            if let Some(new) = msg.body {
+                intercept::changed_body(&mut msg.headers, new.len());
+                loaded = Loaded::Full(new);
+            }
+        }
+        let method = msg.method;
+        let uri = msg.uri;
+        effects.request(&method, &mut msg.headers);
+        if route.is_err() {
+            flow.notes.push("映射失败".into());
+        }
+        capture.tools = flow.notes.join(" · ");
+        let streaming = matches!(&loaded, Loaded::Streaming(_));
         let (req_size, size_known) = loaded.size();
         let (req_bytes, req_forward, req_truncated) = split_loaded(loaded);
-        capture.request_size_known = size_known;
+        capture.request_size_known = if streaming {
+            req_forward.is_end_stream()
+        } else {
+            size_known
+        };
+        let req_truncated = req_truncated
+            || (streaming
+                && !capture.request_size_known
+                && !matches!(route, Ok(intercept::Route::Direct(_))));
         let req_headers = with_host(
-            pretty_headers(&parts.headers),
-            host_header(&uri, &parts.headers),
+            pretty_headers(&msg.headers),
+            host_header(&uri, &msg.headers),
         );
         let path = path_of(&uri);
         let host = display_host(&uri);
@@ -412,72 +628,169 @@ impl State {
             .scheme_str()
             .unwrap_or(if mitm { "https" } else { "http" })
             .to_string();
-        let req_display = if self.store.recording() {
+        let req_display = if record && self.store.recording() {
             decode_for_display(&req_headers, &req_bytes)
         } else {
             String::new()
         };
+        if record && self.store.recording() {
+            self.source
+                .associate(&self.store, &flow.original, &mut capture)
+                .await;
+        }
         capture.request_ready_after = started.elapsed();
-        let session_id = self.store.begin(Session {
-            id: 0,
-            updated: 0,
-            capture,
-            scheme: scheme.clone(),
-            method: method.to_string(),
-            host,
-            path,
-            url: uri.to_string(),
-            status: 0,
-            content_type: String::new(),
-            req_headers,
-            resp_headers: Vec::new(),
-            req_body: req_bytes,
-            req_display,
-            resp_display: String::new(),
-            req_truncated,
-            resp_truncated: false,
-            req_size,
-            resp_size: 0,
-            duration: None,
-            error: String::new(),
-        });
-
-        let mut upstream_headers = cleaned_headers(&parts.headers);
-        apply_length(
-            &mut upstream_headers,
-            &method,
-            size_known.then_some(req_size),
-        );
-        let upstream = Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(req_forward)
-            .unwrap();
-        let mut upstream = upstream;
-        *upstream.headers_mut() = upstream_headers;
-
-        let response = match tokio::time::timeout(
-            Duration::from_secs(45),
-            self.client.request(upstream),
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(err)) => {
-                let message = friendly_error(&format!("{:#}", anyhow::Error::new(err)));
-                self.fail(session_id, started, &message);
-                return text_response(StatusCode::BAD_GATEWAY, &message);
-            }
-            Err(_) => {
-                let message = "等待上游响应超时".to_string();
-                self.fail(session_id, started, &message);
-                return text_response(StatusCode::GATEWAY_TIMEOUT, &message);
-            }
+        let session_id = if record {
+            self.store.begin(Session {
+                id: 0,
+                updated: 0,
+                capture,
+                scheme: scheme.clone(),
+                method: method.to_string(),
+                host,
+                path,
+                url: uri.to_string(),
+                status: 0,
+                content_type: String::new(),
+                req_headers,
+                resp_headers: Vec::new(),
+                req_body: req_bytes,
+                req_display,
+                resp_display: String::new(),
+                req_truncated,
+                resp_truncated: false,
+                req_size: if streaming { 0 } else { req_size },
+                resp_size: 0,
+                duration: None,
+                error: String::new(),
+            })
+        } else {
+            None
         };
 
-        let response_headers_after = started.elapsed();
+        let mut pending = PendingRequest {
+            store: &self.store,
+            id: session_id,
+            started,
+        };
+        if effects.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(effects.delay_ms.into())).await;
+        }
+        let mut response = match route {
+            Ok(intercept::Route::Direct(target)) => {
+                let mut headers = cleaned_headers(&msg.headers);
+                apply_length(&mut headers, &method, size_known.then_some(req_size));
+                if h2 && (native_rpc || msg.headers.contains_key(header::TE)) {
+                    headers.insert(header::TE, HeaderValue::from_static("trailers"));
+                }
+                let (req_forward, upload) = if streaming {
+                    let req_forward = match session_id
+                        .and_then(|id| rpc_route.as_ref()?.lane(id, false, &headers))
+                    {
+                        Some(lane) => rpc_pause::wrap(req_forward, &mut headers, &self.store, lane),
+                        None => req_forward,
+                    };
+                    streaming::upload(
+                        req_forward,
+                        &self.store,
+                        session_id,
+                        effects,
+                        !intercept::same_origin(&flow.original, &target),
+                    )
+                } else {
+                    let delay = UploadDelay::default();
+                    let body = if effects.upload_kib > 0 {
+                        Paced::new(req_forward, effects.upload_kib, Some(delay.clone())).boxed()
+                    } else {
+                        req_forward
+                    };
+                    (body, streaming::Deadline::Buffered(delay))
+                };
+                let mut upstream = Request::new(req_forward);
+                let native = native_rpc && h2;
+                let require_alpn = native && target.scheme_str() == Some("https");
+                let cleartext_rpc = native && target.scheme_str() == Some("http");
+                let client = self.clients.select(dns, false, cleartext_rpc);
+                if native {
+                    // Never silently downgrade an RPC to a transport that
+                    // cannot carry its trailers and duplex message stream.
+                    *upstream.version_mut() = http::Version::HTTP_2;
+                }
+                *upstream.method_mut() = method.clone();
+                *upstream.uri_mut() = target;
+                *upstream.headers_mut() = headers;
+                let response = tokio::select! {
+                    result = timing::send_upstream(&self.store, &client, upstream, session_id, started) => match result {
+                        Ok(response) => response,
+                        Err(err) => {
+                            let message = if require_alpn && err.connect_info().is_some_and(|info| !info.is_negotiated_h2()) {
+                                "上游未协商 HTTP/2，无法转发原生 gRPC 请求".to_owned()
+                            } else {
+                                friendly_error(&format!("{:#}", anyhow::Error::new(err)))
+                            };
+                            pending.fail(&message);
+                            return text_response(StatusCode::BAD_GATEWAY, &message);
+                        }
+                    },
+                    _ = upload.timeout(Duration::from_secs(45)) => {
+                        let message = "等待上游响应超时";
+                        pending.fail(message);
+                        return text_response(StatusCode::GATEWAY_TIMEOUT, message);
+                    }
+                };
+                response.map(|b| b.map_err(|e| Box::new(e) as DynErr).boxed())
+            }
+            Ok(intercept::Route::Local(local)) => local,
+            Err(err) => {
+                pending.fail(&err);
+                return text_response(StatusCode::BAD_GATEWAY, &err);
+            }
+        };
+        let headers_after = started.elapsed();
+        if !flow.aborted {
+            response = match flow
+                .response(response, &method, &uri, downstream_head)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    pending.fail(&err);
+                    return text_response(StatusCode::BAD_GATEWAY, &err);
+                }
+            };
+        }
+        effects.response(response.headers_mut());
+        if !downstream_head && !flow.aborted {
+            if let Some(lane) =
+                session_id.and_then(|id| rpc_route.as_ref()?.lane(id, true, response.headers()))
+            {
+                let (mut parts, body) = response.into_parts();
+                let body = rpc_pause::wrap(body, &mut parts.headers, &self.store, lane);
+                response = Response::from_parts(parts, body);
+            }
+            response = self.store.mirror.wrap(&flow.original, &method, response);
+        }
+        self.observe_response(
+            response,
+            pending.id.take(),
+            started,
+            effects,
+            headers_after,
+            Some(&flow.notes),
+        )
+    }
+
+    fn observe_response(
+        &self,
+        response: Response<OutBody>,
+        session_id: Option<u64>,
+        started: Instant,
+        effects: Effects,
+        response_headers_after: Duration,
+        notes: Option<&[String]>,
+    ) -> Response<OutBody> {
         let status = response.status();
         let (resp_parts, resp_body) = response.into_parts();
+        let resp_body = Paced::response(resp_body, effects);
         let headers = cleaned_headers(&resp_parts.headers);
         let body = if let Some(id) = session_id {
             let capture_headers = pretty_headers(&resp_parts.headers);
@@ -491,9 +804,21 @@ impl State {
                 .split(';')
                 .next()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+            let mut grpc = crate::grpc::is_grpc(&resp_parts.headers)
+                || crate::grpc::is_web(&resp_parts.headers);
             self.store.finish(id, |session| {
+                grpc |= session.capture.grpc.is_some();
+                if grpc {
+                    session.capture.grpc.get_or_insert_with(Box::default);
+                }
                 session.capture.response_version = Some(resp_parts.version);
-                session.capture.response_headers_after = Some(response_headers_after);
+                session
+                    .capture
+                    .response_headers_after
+                    .get_or_insert(response_headers_after);
+                if let Some(notes) = notes {
+                    session.capture.tools = notes.join(" · ");
+                }
                 session.status = status.as_u16();
                 session.content_type = content_type;
                 session.resp_headers = capture_headers.clone();
@@ -506,60 +831,99 @@ impl State {
                 headers: capture_headers,
                 prefix: Vec::new(),
                 received: 0,
+                first_data: None,
                 live_text,
+                grpc,
+                trailers: Vec::new(),
                 preview_at: None,
                 previewed: 0,
             }
-            .map_err(|err| Box::new(err) as DynErr)
             .boxed()
         } else {
-            resp_body.map_err(|err| Box::new(err) as DynErr).boxed()
+            resp_body.boxed()
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
     }
+}
 
-    fn fail(&self, id: Option<u64>, started: Instant, message: &str) {
-        let Some(id) = id else {
-            return;
-        };
-        let duration = started.elapsed();
-        let message = message.to_string();
+// Own the unfinished session until the streaming observer or WebSocket relay
+// takes over. Cancelling a listener drops in-flight service futures.
+struct PendingRequest<'a> {
+    store: &'a Store,
+    id: Option<u64>,
+    started: Instant,
+}
+
+impl PendingRequest<'_> {
+    fn fail(&mut self, message: &str) {
+        let Some(id) = self.id.take() else { return };
+        let duration = self.started.elapsed();
         self.store.finish(id, |session| {
-            session.error = message;
+            session.error = message.to_owned();
             session.duration = Some(duration);
         });
+    }
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.fail("请求中断，客户端已断开或代理已停止");
     }
 }
 
 // Observe bytes as the downstream connection requests them. Waiting for a full
 // body here would stall long-lived responses such as server-sent events.
 struct ObservedResponse {
-    body: Incoming,
+    body: Paced<OutBody>,
     store: Arc<Store>,
     id: Option<u64>,
     started: Instant,
     headers: Vec<(String, String)>,
     prefix: Vec<u8>,
     received: u64,
+    first_data: Option<Duration>,
     live_text: bool,
+    grpc: bool,
+    trailers: Vec<(String, String)>,
     preview_at: Option<Instant>,
     previewed: usize,
 }
 
 impl ObservedResponse {
     fn observe(&mut self, data: &[u8]) {
+        if !data.is_empty() && self.first_data.is_none() {
+            self.first_data = Some(self.started.elapsed());
+        }
+        let keep = data
+            .len()
+            .min((DISPLAY_CAP as u64).saturating_sub(self.received) as usize);
         self.received += data.len() as u64;
-        let keep = data.len().min(DISPLAY_CAP - self.prefix.len());
+        let update_due = self
+            .preview_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+        if self.grpc {
+            // A message can span several DATA frames, then remain idle until
+            // the next client message. Publish each retained fragment promptly.
+            if keep != 0 || update_due {
+                if let Some(id) = self.id {
+                    self.store.finish(id, |s| {
+                        if let Some(grpc) = &mut s.capture.grpc {
+                            grpc.response.extend_from_slice(&data[..keep]);
+                        }
+                        s.resp_size = self.received;
+                        s.resp_truncated = self.received > DISPLAY_CAP as u64;
+                    });
+                }
+                self.preview_at = Some(Instant::now());
+            }
+            return;
+        }
         self.prefix.extend_from_slice(&data[..keep]);
 
-        if self.live_text
-            && self
-                .preview_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-        {
+        if self.live_text && update_due {
             // Bound the cost of an open-ended SSE stream's live text preview.
             const LIVE_CAP: usize = 64 * 1024;
             let text_end = self.prefix.len().min(LIVE_CAP);
@@ -585,11 +949,42 @@ impl ObservedResponse {
     fn finish(&mut self, error: Option<String>) {
         let Some(id) = self.id.take() else { return };
         let duration = self.started.elapsed();
+        if self.grpc {
+            let Some(prefix) = self
+                .store
+                .inspect(id, |s| {
+                    s.capture.grpc.as_ref().map(|grpc| grpc.response.clone())
+                })
+                .flatten()
+            else {
+                return;
+            };
+            self.prefix = prefix;
+            // gRPC-Web carries the final headers inside the last data frame.
+            // Decode only the retained prefix and never change forwarded bytes.
+            if error.is_none() && self.received == self.prefix.len() as u64 {
+                let mut fields = crate::grpc::web_trailers(&self.headers, &self.prefix);
+                fields.append(&mut self.trailers);
+                self.trailers = fields;
+            }
+        }
         let display = decode_for_display(&self.headers, &self.prefix);
         self.store.finish(id, |s| {
             s.resp_display = display;
+            if let Some(net) = &mut s.capture.network {
+                net.first_data_after = self.first_data;
+            }
             s.resp_size = self.received;
             s.resp_truncated = self.received > self.prefix.len() as u64;
+            if let Some(grpc) = &mut s.capture.grpc {
+                grpc.trailers = std::mem::take(&mut self.trailers);
+            } else if !self.prefix.is_empty() && s.capture.websocket.is_none() {
+                s.capture.raw_response = Some(crate::store::RawResponse {
+                    bytes: std::mem::take(&mut self.prefix),
+                    har_decoded: false,
+                });
+            }
+            s.resp_truncated |= error.is_some();
             s.capture.response_size_known = error.is_none();
             s.duration = Some(duration);
             if let Some(error) = error {
@@ -601,7 +996,7 @@ impl ObservedResponse {
 
 impl HttpBody for ObservedResponse {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = DynErr;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -613,7 +1008,12 @@ impl HttpBody for ObservedResponse {
                 if let Some(bytes) = frame.data_ref() {
                     self.observe(bytes);
                 }
-                if self.body.is_end_stream() {
+                if self.grpc {
+                    if let Some(fields) = frame.trailers_ref() {
+                        self.trailers = pretty_headers(fields);
+                    }
+                }
+                if frame.is_trailers() || self.body.is_end_stream() {
                     self.finish(None);
                 }
             }
@@ -661,20 +1061,83 @@ impl rustls::server::ResolvesServerCert for HostResolver {
     }
 }
 
-fn build_client(config: ClientConfig) -> HttpClient {
+// A pool keyed only by origin could keep sending new requests to the old
+// IP even after a DNS change. Swap all protocols together. Active streams
+// retain their previous client and the matching immutable resolver.
+#[derive(Clone)]
+struct Clients {
+    tls: Arc<ClientConfig>,
+    pools: Arc<parking_lot::Mutex<Option<Pools>>>,
+}
+
+struct Pools {
+    dns: Arc<crate::dns::Table>,
+    normal: HttpClient,
+    websocket: HttpClient,
+    h2c: HttpClient,
+}
+
+impl Clients {
+    fn new(tls: ClientConfig) -> Self {
+        Self {
+            tls: Arc::new(tls),
+            pools: Default::default(),
+        }
+    }
+    fn select(&self, dns: Arc<crate::dns::Table>, ws: bool, h2c: bool) -> HttpClient {
+        let mut guard = self.pools.lock();
+        if let Some(pools) = guard.as_ref() {
+            if !Arc::ptr_eq(&pools.dns, &dns) {
+                *guard = None;
+            }
+        }
+        let pools = guard.get_or_insert_with(|| Pools {
+            normal: build_client((*self.tls).clone(), true, dns.clone()),
+            websocket: build_client((*self.tls).clone(), false, dns.clone()),
+            h2c: build_h2c_client((*self.tls).clone(), dns.clone()),
+            dns,
+        });
+        if ws {
+            &pools.websocket
+        } else if h2c {
+            &pools.h2c
+        } else {
+            &pools.normal
+        }
+        .clone()
+    }
+}
+
+fn connector(config: ClientConfig, allow_h2: bool, dns: Arc<crate::dns::Table>) -> Connector {
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
         .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
+        .enable_http1();
+    if allow_h2 {
+        connector.enable_http2().wrap_connector(timing::Tcp(dns))
+    } else {
+        connector.wrap_connector(timing::Tcp(dns))
+    }
+}
+
+fn build_client(config: ClientConfig, allow_h2: bool, dns: Arc<crate::dns::Table>) -> HttpClient {
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(60))
-        .build(connector)
+        .build(connector(config, allow_h2, dns))
+}
+
+// Cleartext gRPC needs prior knowledge. Do not contaminate the regular pool
+// for HTTP/1.1 services on the same host or send a preface after ALPN fallback.
+fn build_h2c_client(config: ClientConfig, dns: Arc<crate::dns::Table>) -> HttpClient {
+    Client::builder(TokioExecutor::new())
+        .http2_only(true)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build(connector(config, true, dns))
 }
 
 enum Loaded<B> {
     Full(Bytes),
+    Streaming(B),
     Partial { head: Bytes, rest: B },
 }
 
@@ -683,6 +1146,7 @@ impl<B: HttpBody> Loaded<B> {
     fn size(&self) -> (u64, bool) {
         match self {
             Self::Full(bytes) => (bytes.len() as u64, true),
+            Self::Streaming(body) => body.size_hint().exact().map_or((0, false), |n| (n, true)),
             Self::Partial { head, rest } => {
                 let prefix = head.len() as u64;
                 match rest.size_hint().exact() {
@@ -722,6 +1186,11 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     match loaded {
+        Loaded::Streaming(body) => (
+            Vec::new(),
+            body.map_err(|err| Box::new(err) as DynErr).boxed(),
+            false,
+        ),
         Loaded::Full(bytes) => {
             let truncated = bytes.len() > DISPLAY_CAP;
             let stored = if truncated {
@@ -833,19 +1302,6 @@ fn text_response(status: StatusCode, message: &str) -> Response<OutBody> {
         .header(header::CONTENT_LENGTH, body.len())
         .body(full_body(Bytes::from(body)))
         .unwrap()
-}
-
-fn rewrite_https(req: Request<Incoming>, authority: &str) -> Request<Incoming> {
-    let (mut parts, body) = req.into_parts();
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|item| item.as_str())
-        .unwrap_or("/");
-    if let Ok(uri) = format!("https://{authority}{path}").parse() {
-        parts.uri = uri;
-    }
-    Request::from_parts(parts, body)
 }
 
 fn absolute_uri(uri: &Uri, headers: &HeaderMap, mitm: bool) -> Result<Uri, String> {
@@ -1082,6 +1538,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_tools_apply_in_both_directions_even_when_paused() {
+        let upstream = spawn_origin(None).await;
+        let origin = upstream.parse::<Uri>().unwrap();
+        let (tx, rx) = watch::channel(NetworkTools::default());
+        let store = Arc::new(Store::new());
+        let proxy =
+            ProxyHandle::start("127.0.0.1:0", None, store.clone(), rx, Default::default()).unwrap();
+        let client = client_for(proxy.addr());
+        let send = |path: &str| {
+            client
+                .get(format!("{upstream}/{path}"))
+                .header(header::COOKIE, "a=b")
+                .header(header::IF_NONE_MATCH, "etag")
+                .send()
+        };
+        let effects = Effects {
+            no_cache: true,
+            block_cookies: true,
+            ..Default::default()
+        };
+        tx.send_replace(NetworkTools {
+            host: origin.authority().unwrap().to_string(),
+            path: "/tools/scoped".into(),
+            effects,
+        });
+        let filtered = send("tools/scoped").await.unwrap();
+        assert_eq!(
+            filtered.headers()[header::CACHE_CONTROL],
+            "no-store, no-cache"
+        );
+        assert!(!filtered.headers().contains_key(header::ETAG));
+        assert!(!filtered.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(filtered.text().await.unwrap(), "false false true");
+        wait_done(&store).await;
+        let detail = store.detail(1).unwrap();
+        assert!(!detail.req_head.contains("a=b"));
+        assert!(!detail.resp_head.contains("Set-Cookie"));
+        assert_eq!(detail.tools, effects.summary());
+
+        let unfiltered = send("tools/other").await.unwrap();
+        assert_eq!(
+            unfiltered
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .count(),
+            2
+        );
+        assert_eq!(unfiltered.text().await.unwrap(), "true true false");
+        store.set_recording(false);
+        assert_eq!(
+            send("tools/scoped").await.unwrap().text().await.unwrap(),
+            "false false true"
+        );
+        tx.send_replace(NetworkTools::default());
+        assert_eq!(
+            send("tools/scoped").await.unwrap().text().await.unwrap(),
+            "true true false"
+        );
+        assert_eq!(store.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn delay_and_both_rate_limits_are_visible_in_capture_and_client() {
+        let upstream = spawn_origin(None).await;
+        let store = Arc::new(Store::new());
+        let settings = NetworkTools {
+            effects: Effects {
+                delay_ms: 60,
+                upload_kib: 16,
+                download_kib: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let proxy = ProxyHandle::start(
+            "127.0.0.1:0",
+            None,
+            store.clone(),
+            watch::channel(settings).1,
+            Default::default(),
+        )
+        .unwrap();
+        let client = client_for(proxy.addr());
+        let payload = vec![42; 2048];
+        let start = Instant::now();
+        let response = client
+            .post(format!("{upstream}/echo"))
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.bytes().await.unwrap(), payload);
+        // 60 ms + 125 ms upload + 125 ms download, with a small clock tolerance.
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        wait_done(&store).await;
+        store
+            .inspect(1, |s| {
+                assert_eq!(s.resp_size, payload.len() as u64);
+                assert_eq!(s.req_body, payload);
+                assert_eq!(s.resp_display, "*".repeat(2048));
+                assert!(s.duration.unwrap() >= Duration::from_millis(300));
+                let timing = s.capture.network.unwrap();
+                assert!(timing.before >= Duration::from_millis(50));
+                assert!(timing.send.unwrap() >= Duration::from_millis(115));
+                let first = timing.first_data_after.unwrap();
+                assert!(first >= s.capture.response_headers_after.unwrap());
+                assert!(first <= s.duration.unwrap());
+                assert!(s.error.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_stop_marks_inflight_request_as_interrupted() {
+        use listeners::{Config, Protocol};
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (proxy, store, _dir) = start_proxy().await;
+        let config = Config::new(
+            Protocol::Http,
+            "0",
+            "127.0.0.1",
+            &origin.local_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        let listener = proxy.listeners.start(&config);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !listener.listening() {
+                assert!(!listener.status().stopped);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let url = format!("http://127.0.0.1:{}/waiting", listener.status().port);
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let pending = tokio::spawn(client.get(url).send());
+            let (_upstream, _) = origin.accept().await.unwrap();
+            listener.stop();
+            wait_done(&store).await;
+            assert_eq!(store.filtered("error:true").len(), 1);
+            assert!(pending.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_connection_skips_dns_and_connect_on_second_request() {
+        let target = spawn_origin(None).await.replace("127.0.0.1", "localhost");
+        let (proxy, store, _dir) = start_proxy().await;
+        let client = client_for(proxy.addr());
+        for _ in 0..2 {
+            let res = client.get(format!("{target}/ping")).send().await.unwrap();
+            assert_eq!(res.text().await.unwrap(), "pong");
+        }
+        let rows = store.filtered("");
+        assert_eq!(rows.len(), 2);
+        let first = rows[0].network.unwrap();
+        let next = rows[1].network.unwrap();
+        assert_eq!(first.reused, Some(false));
+        assert!(first.dns.is_some());
+        assert!(first.tcp.is_some());
+        assert!(first.tls.is_none());
+        assert_eq!(next.reused, Some(true));
+        assert!(next.dns.is_none() && next.tcp.is_none() && next.tls.is_none());
+        assert_eq!(next.remote.unwrap(), first.remote.unwrap());
+        assert!(store.detail(2).unwrap().timing.contains("复用已有连接"));
+    }
+
+    #[tokio::test]
     async fn captures_https() {
         let (acceptor, cert) = test_acceptor();
         let upstream = spawn_origin(Some(acceptor)).await;
@@ -1093,17 +1717,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ca::load_or_create_in(dir.path()).unwrap());
         let store = Arc::new(Store::new());
-        let proxy =
-            ProxyHandle::start_with_tls("127.0.0.1:0", Some(ca), store.clone(), tls).unwrap();
+        let proxy = ProxyHandle::start_with_tls(
+            "127.0.0.1:0",
+            Some(ca),
+            store.clone(),
+            tls,
+            watch::channel(NetworkTools::default()).1,
+            Default::default(),
+        )
+        .unwrap();
         let client = client_for(proxy.addr());
         let response = client.get(format!("{upstream}/ping")).send().await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
         let text = response.text().await.unwrap();
         assert_eq!(text, "pong");
         wait_done(&store).await;
         let detail = store.detail(1).unwrap();
         assert!(detail.title.starts_with("GET https://"));
+        let network = store.inspect(1, |s| s.capture.network.unwrap()).unwrap();
+        assert!(network.tls.unwrap() > Duration::ZERO);
+        assert!(network.tcp.unwrap() > Duration::ZERO);
+        assert!(network.dns.is_none());
+        assert_eq!(network.reused, Some(false));
+        assert!(detail.timing.contains("TLS 握手"));
         assert!(detail.resp_body_full.contains("pong"));
         assert!(detail.meta.contains("200"));
+        store
+            .inspect(1, |s| {
+                assert_eq!(s.capture.request_version, http::Version::HTTP_2);
+                assert_eq!(s.capture.response_version, Some(http::Version::HTTP_11));
+            })
+            .unwrap();
+        let legacy = reqwest::Client::builder()
+            .http1_only()
+            .proxy(reqwest::Proxy::all(format!("http://{}", proxy.addr())).unwrap())
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = legacy.get(format!("{upstream}/ping")).send().await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_11);
+        assert_eq!(response.text().await.unwrap(), "pong");
+        assert_eq!(
+            store.inspect(2, |s| s.capture.request_version),
+            Some(http::Version::HTTP_11)
+        );
+        let response = client
+            .post(format!("{upstream}/service/Call"))
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(vec![0; 5])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.text().await.unwrap().contains("未协商 HTTP/2"));
+        assert!(store.detail(3).unwrap().error.contains("gRPC"));
     }
 
     #[tokio::test]
@@ -1144,6 +1812,10 @@ mod tests {
         assert!(tail.iter().all(|b| *b == b'x'));
         origin.await.unwrap();
         wait_done(&store).await;
+        assert_eq!(
+            store.inspect(1, |s| s.body_bytes(true).unwrap().len()),
+            Some(DISPLAY_CAP)
+        );
         assert_eq!(
             store.inspect(1, |s| (
                 s.resp_size,
@@ -1216,11 +1888,16 @@ mod tests {
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let state = State {
-            client: build_client(tls),
+            source: Default::default(),
+            dns: store.dns.clone(),
+            clients: Clients::new(tls),
+            socks_label: None,
             ca: Some(ca.clone()),
             store: store.clone(),
             listen_port: addr.port(),
             peers: peers.clone(),
+            tools: watch::channel(NetworkTools::default()).1,
+            rules: Default::default(),
         };
         // The requests, CONNECT tunnel, and TLS handshake use sockets. Supply the
         // remote identity at the accept boundary without changing a network interface.
@@ -1414,15 +2091,22 @@ mod tests {
         assert!(proxy.phone_peers_for(Ipv4Addr::LOCALHOST).is_empty());
     }
 
-    async fn start_proxy() -> (ProxyHandle, Arc<Store>, tempfile::TempDir) {
+    pub(super) async fn start_proxy() -> (ProxyHandle, Arc<Store>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ca::load_or_create_in(dir.path()).unwrap());
         let store = Arc::new(Store::new());
-        let proxy = ProxyHandle::start("127.0.0.1:0", Some(ca), Arc::clone(&store)).unwrap();
+        let proxy = ProxyHandle::start(
+            "127.0.0.1:0",
+            Some(ca),
+            Arc::clone(&store),
+            watch::channel(NetworkTools::default()).1,
+            Default::default(),
+        )
+        .unwrap();
         (proxy, store, dir)
     }
 
-    fn client_for(addr: &str) -> reqwest::Client {
+    pub(super) fn client_for(addr: &str) -> reqwest::Client {
         reqwest::Client::builder()
             .proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap())
             .danger_accept_invalid_certs(true)
@@ -1442,7 +2126,7 @@ mod tests {
         panic!("会话没有完成: {}", store.len());
     }
 
-    async fn spawn_origin(tls: Option<TlsAcceptor>) -> String {
+    pub(super) async fn spawn_origin(tls: Option<TlsAcceptor>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         if let Some(acceptor) = tls {
@@ -1482,11 +2166,29 @@ mod tests {
 
     async fn origin_service(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
         let path = req.uri().path().to_string();
+        if path.starts_with("/tools/") {
+            let headers = req.headers();
+            let echo = format!(
+                "{} {} {}",
+                headers.contains_key(header::COOKIE),
+                headers.contains_key(header::IF_NONE_MATCH),
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .is_some_and(|v| v == "no-cache")
+            );
+            return Ok(Response::builder()
+                .header(header::SET_COOKIE, "a=1")
+                .header(header::SET_COOKIE, "b=2")
+                .header(header::ETAG, "etag")
+                .body(Full::new(Bytes::from(echo)))
+                .unwrap());
+        }
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
-        let (content_type, body) = if path.contains("ping") {
+        let (content_type, body) = if path == "/echo" {
+            ("text/plain", bytes)
+        } else if path.contains("ping") {
             ("text/plain", Bytes::from_static(b"pong"))
         } else {
-            let _ = bytes;
             ("application/json", Bytes::from_static(br#"{"ok":true}"#))
         };
         Ok(Response::builder()
@@ -1495,7 +2197,7 @@ mod tests {
             .unwrap())
     }
 
-    fn test_acceptor() -> (TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
+    pub(super) fn test_acceptor() -> (TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
         install_crypto();
         let key = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();

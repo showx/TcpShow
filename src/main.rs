@@ -1,20 +1,32 @@
 mod app;
+mod breakpoints;
 mod ca;
+mod charles;
+mod cli;
 mod composer;
+mod dns;
+mod export;
 mod filter;
+mod grpc;
 mod guide;
 mod har;
 mod inspector;
 mod lan;
 mod library;
 mod phone;
+mod process;
 mod proxy;
+mod rules;
 mod store;
 mod sysproxy;
+mod ws_edit;
 
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    if let Some(code) = cli::dispatch() {
+        std::process::exit(code);
+    }
     ca::install_crypto();
     let icon = load_icon();
     let options = eframe::NativeOptions {

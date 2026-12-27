@@ -20,6 +20,25 @@ struct Row {
     wire_value: Option<String>,
 }
 
+// Editing a component encodes its literal text. Keep placeholders readable
+// until the selected environment supplies their values at send time.
+fn encode_component(mut input: &str) -> String {
+    let mut output = String::new();
+    while let Some((text, tail)) = input.split_once("{{") {
+        output.extend(form_urlencoded::byte_serialize(text.as_bytes()));
+        output.push_str("{{");
+        let Some((key, rest)) = tail.split_once("}}") else {
+            input = tail;
+            break;
+        };
+        output.push_str(key.trim());
+        output.push_str("}}");
+        input = rest;
+    }
+    output.extend(form_urlencoded::byte_serialize(input.as_bytes()));
+    output
+}
+
 impl Row {
     fn parse(segment: &str) -> Self {
         let (wire_key, wire_value) = match segment.split_once('=') {
@@ -39,26 +58,30 @@ impl Row {
     }
 
     fn encode_key(&mut self) {
-        self.wire_key = form_urlencoded::byte_serialize(self.key.as_bytes()).collect();
+        self.wire_key = encode_component(&self.key);
     }
 
     fn encode_value(&mut self) {
-        self.wire_value = Some(form_urlencoded::byte_serialize(self.value.as_bytes()).collect());
+        self.wire_value = Some(encode_component(&self.value));
     }
 }
 
 impl Parts {
     fn parse(input: &str) -> Option<Self> {
-        let (scheme, rest) = input.split_once("://")?;
-        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            || rest.starts_with(['/', '?', '#'])
-            || input.chars().any(|ch| ch.is_ascii_control() || ch == '\\')
-            || input.trim() != input
-        {
+        if input.chars().any(|ch| ch.is_ascii_control() || ch == '\\') || input.trim() != input {
             return None;
         }
-        let parsed = Url::parse(input).ok()?;
-        parsed.host()?;
+        if !input.starts_with("{{") {
+            let (scheme, rest) = input.split_once("://")?;
+            if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                || rest.starts_with(['/', '?', '#'])
+            {
+                return None;
+            }
+            if !input.contains("{{") {
+                Url::parse(input).ok()?.host()?;
+            }
+        }
         let (before_fragment, fragment) =
             input.find('#').map_or((input, ""), |at| input.split_at(at));
         let (base, query) = before_fragment
@@ -174,6 +197,20 @@ impl QueryEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_parameters_are_not_encoded_until_send() {
+        let mut parts = Parts::parse("{{baseUrl}}/search?q={{term}}&a=%2F").unwrap();
+        parts.rows[0].key = "foo {{key}}".into();
+        parts.rows[0].value = "a+b & {{ term }}!".into();
+        parts.rows[0].encode_key();
+        parts.rows[0].encode_value();
+        assert_eq!(
+            parts.to_url(),
+            "{{baseUrl}}/search?foo+{{key}}=a%2Bb+%26+{{term}}%21&a=%2F"
+        );
+        assert!(Parts::parse("https://{{host}}:{{port}}/?a={{b}}").is_some());
+    }
 
     #[test]
     fn changing_one_component_preserves_other_wire_bytes() {

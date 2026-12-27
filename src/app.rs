@@ -1,4 +1,21 @@
+mod autosave;
+mod compare;
 mod connection;
+mod dns;
+mod listeners;
+mod mirror;
+mod network;
+mod process;
+mod repeat;
+mod rules;
+mod sessions;
+mod socks;
+mod structure;
+mod tabs;
+mod timeline;
+mod tools;
+
+use sessions::{session_menu, FileResult, SessionAction};
 
 use crate::inspector::{Inspector, InspectorAction};
 use connection::Connection;
@@ -32,7 +49,7 @@ const PURPLE: Color32 = Color32::from_rgb(0xC7, 0x92, 0xEA);
 
 enum Event {
     CertCheck(bool),
-    Exported(Result<(usize, usize, std::path::PathBuf), String>),
+    File(Result<FileResult, String>),
     CertInstalled(Result<(), String>),
     SysProxy {
         active: bool,
@@ -55,6 +72,14 @@ struct Toast {
     until: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ListMode {
+    #[default]
+    Sequence,
+    Structure,
+    Timeline,
+}
+
 pub struct TcpShowApp {
     store: Arc<Store>,
     ca: Option<Arc<Ca>>,
@@ -66,7 +91,25 @@ pub struct TcpShowApp {
     filter_error: Option<String>,
     composer: Composer,
     library: Library,
-    exporting: bool,
+    autosave: autosave::AutoSave,
+    file_task: Option<&'static str>,
+    confirm_save: Option<(Vec<u64>, sessions::Save)>,
+    tabs: tabs::Tabs,
+    mode: ListMode,
+    structure: structure::Structure,
+    compare: compare::Compare,
+    network: network::NetworkPanel,
+    listeners: listeners::ListenerPanel,
+    dns: dns::Panel,
+    socks: socks::SocksPanel,
+    mirror: mirror::MirrorWindow,
+    process: process::ProcessPanel,
+    repeat: repeat::Repeat,
+    rules: crate::rules::Runtime,
+    rule_panel: rules::RulesPanel,
+    paused: crate::breakpoints::Editor,
+    ws_editor: crate::ws_edit::Editor,
+    rpc_editor: crate::grpc::pause::Editor,
     recording: bool,
     phone_mode: bool,
     connection: Connection,
@@ -111,6 +154,7 @@ impl TcpShowApp {
             Err(err) => (None, Some(err.to_string())),
         };
         let store = Arc::new(Store::new());
+        let (rules, rules_warning) = crate::rules::Runtime::load_default();
         let mut app = Self {
             store,
             ca,
@@ -122,7 +166,25 @@ impl TcpShowApp {
             filter_error: None,
             composer: Composer::default(),
             library: Library::default(),
-            exporting: false,
+            autosave: Default::default(),
+            listeners: Default::default(),
+            dns: Default::default(),
+            socks: Default::default(),
+            mirror: Default::default(),
+            process: Default::default(),
+            repeat: Default::default(),
+            file_task: None,
+            confirm_save: None,
+            tabs: Default::default(),
+            mode: ListMode::Sequence,
+            structure: Default::default(),
+            compare: Default::default(),
+            network: Default::default(),
+            rules,
+            rule_panel: Default::default(),
+            paused: Default::default(),
+            ws_editor: Default::default(),
+            rpc_editor: Default::default(),
             recording: true,
             phone_mode: false,
             connection: Connection::default(),
@@ -159,6 +221,16 @@ impl TcpShowApp {
             tx,
             shutdown_done: false,
         };
+        app.composer.dns = app.store.dns.clone();
+        if let Some(warning) = rules_warning {
+            app.popup = Some(Popup {
+                title: "启动提示".into(),
+                body: match app.popup.take() {
+                    Some(other) => format!("{}\n\n{warning}", other.body),
+                    None => warning,
+                },
+            });
+        }
         app.start_proxy();
         app.spawn_cert_check();
         app
@@ -191,6 +263,8 @@ impl TcpShowApp {
             &self.bind_spec(port),
             self.ca.clone(),
             Arc::clone(&self.store),
+            self.network.subscribe(),
+            self.rules.clone(),
         ) {
             Ok(proxy) => {
                 if let Ok(addr) = proxy.addr().parse::<SocketAddr>() {
@@ -418,29 +492,7 @@ impl TcpShowApp {
     fn pump(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Exported(result) => {
-                    self.exporting = false;
-                    match result {
-                        Ok((written, requested, path)) => {
-                            let skipped = requested - written;
-                            let suffix = if skipped == 0 {
-                                String::new()
-                            } else {
-                                format!("（{skipped} 条记录已移除）")
-                            };
-                            self.popup = Some(Popup {
-                                title: "HAR 已导出".into(),
-                                body: format!("{written} 条会话{suffix}\n{}", path.display()),
-                            });
-                        }
-                        Err(err) => {
-                            self.popup = Some(Popup {
-                                title: "HAR 导出失败".into(),
-                                body: err,
-                            })
-                        }
-                    }
-                }
+                Event::File(result) => self.finish_file(result),
                 Event::CertCheck(trusted) => self.cert_trusted = Some(trusted),
                 Event::CertInstalled(result) => {
                     self.cert_busy = false;
@@ -487,8 +539,14 @@ impl TcpShowApp {
         }
     }
 
+    fn focus_filter(&self) -> bool {
+        self.mode != ListMode::Structure
+            && self.structure.only
+            && !self.structure.focused.is_empty()
+    }
+
     fn sync_view(&mut self) {
-        let generation = self.store.generation();
+        let generation = self.viewed_store().generation();
         if generation == self.seen_gen && self.filter == self.applied_filter {
             return;
         }
@@ -497,7 +555,16 @@ impl TcpShowApp {
             self.applied_filter = self.filter.clone();
             self.filter_error = crate::filter::Query::parse(&self.filter).err();
         }
-        self.summaries = self.store.filtered(&self.filter);
+        self.summaries = if self.tabs.is_live() {
+            self.store.in_tab(self.tabs.id(), &self.filter)
+        } else {
+            self.viewed_store().filtered(&self.filter)
+        };
+        if self.focus_filter() {
+            self.summaries
+                .retain(|row| self.structure.focused.contains(&structure::origin(row)));
+        }
+        self.structure.invalidate();
         let fingerprint = self.selected.and_then(|id| {
             self.summaries
                 .iter()
@@ -522,11 +589,12 @@ impl TcpShowApp {
     }
 
     fn load_detail(&mut self) {
+        self.inspector.suspend();
         let Some(id) = self.selected else {
             self.detail = None;
             return;
         };
-        let Some(detail) = self.store.detail(id) else {
+        let Some(detail) = self.viewed_store().detail(id) else {
             self.selected = None;
             self.detail = None;
             return;
@@ -536,6 +604,15 @@ impl TcpShowApp {
 
     fn move_selection(&mut self, delta: isize) {
         if self.summaries.is_empty() {
+            return;
+        }
+        if self.mode == ListMode::Structure {
+            self.selected = self
+                .structure
+                .move_selection(&self.summaries, self.selected, delta);
+            self.scroll_selected = true;
+            self.follow = false;
+            self.load_detail();
             return;
         }
         let last = self.summaries.len() - 1;
@@ -553,7 +630,7 @@ impl TcpShowApp {
     fn copy_curl(&mut self, ctx: &Context) {
         match self
             .selected
-            .and_then(|id| self.store.inspect(id, |s| s.curl()))
+            .and_then(|id| self.viewed_store().inspect(id, |s| s.curl()))
         {
             Some(Ok(command)) => {
                 ctx.copy_text(command);
@@ -565,7 +642,7 @@ impl TcpShowApp {
     }
 
     fn edit_capture(&mut self, id: u64) {
-        match self.store.inspect(id, Draft::from_session) {
+        match self.viewed_store().inspect(id, Draft::from_session) {
             Some(Ok(draft)) => {
                 self.connection.open = false;
                 self.library.detach();
@@ -582,51 +659,10 @@ impl TcpShowApp {
         }
     }
 
-    fn export_filtered(&mut self) {
-        if self.exporting {
-            return;
-        }
-        self.sync_view();
-        let ids: Vec<_> = self.summaries.iter().map(|s| s.id).collect();
-        if ids.is_empty() {
-            self.toast("当前没有可导出的会话");
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导出当前筛选的会话（仅元数据）")
-            .add_filter("HTTP Archive", &["har"])
-            .set_file_name("TcpShow.har")
-            .save_file()
-        else {
-            return;
-        };
-        let store = Arc::clone(&self.store);
-        let tx = self.tx.clone();
-        self.exporting = true;
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<_> {
-                use std::io::{BufWriter, Write};
-                let folder = path
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("保存位置无效"))?;
-                let mut file = tempfile::NamedTempFile::new_in(folder)?;
-                let mut writer = BufWriter::new(file.as_file_mut());
-                let count = crate::har::write(&store, &ids, &mut writer)?;
-                anyhow::ensure!(count > 0, "所选会话已移除，本次没有可导出的记录。");
-                writer.flush()?;
-                drop(writer);
-                file.as_file().sync_all()?;
-                file.persist(&path)?;
-                Ok((count, ids.len(), path))
-            })();
-            let _ = tx.send(Event::Exported(result.map_err(|err| err.to_string())));
-        });
-    }
-
     fn clear_sessions(&mut self) {
-        self.store.clear();
+        self.clear_current();
         self.selected = None;
-        self.detail = None;
+        self.reset_view();
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -651,6 +687,7 @@ impl TcpShowApp {
             return false;
         }
         self.shutdown_done = true;
+        self.repeat.cancel();
         if let Some(mut proxy) = self.proxy.take() {
             proxy.stop();
         }
@@ -681,13 +718,48 @@ impl eframe::App for TcpShowApp {
                 100
             },
         ));
-        if ctx.input(|input| input.viewport().close_requested()) && !self.shutdown() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.file_task.is_some() || self.autosave.busy() {
+                self.toast("请等待文件操作完成");
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if !self.shutdown() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
         let capture_keys = !self.connection.open
             && !self.composer.open
             && !self.library.is_open()
-            && self.popup.is_none();
+            && !self.tabs.editing()
+            && self.popup.is_none()
+            && !self.compare.is_open()
+            && self.confirm_save.is_none()
+            && !self.network.is_open()
+            && !self.listeners.is_open()
+            && !self.socks.is_open()
+            && !self.dns.is_open()
+            && !self.mirror.is_open()
+            && !self.process.open
+            && !self.repeat.is_open()
+            && !self.autosave.is_open()
+            && !self.rule_panel.is_open()
+            && !self.paused.is_open()
+            && !self.rpc_editor.is_open()
+            && !self.ws_editor.is_open();
+        if capture_keys {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N)) {
+                self.new_capture();
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W)) {
+                self.close_current_tab();
+            }
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Tab)
+            }) {
+                self.cycle_tab(true);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Tab)) {
+                self.cycle_tab(false);
+            }
+        }
         if capture_keys && !ctx.wants_keyboard_input() {
             if ctx.input(|input| input.key_pressed(Key::ArrowDown)) {
                 self.move_selection(1);
@@ -695,6 +767,12 @@ impl eframe::App for TcpShowApp {
             if ctx.input(|input| input.key_pressed(Key::ArrowUp)) {
                 self.move_selection(-1);
             }
+        }
+        if capture_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+            self.open_archive();
+        }
+        if capture_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+            self.save_results(sessions::Save::Native);
         }
         if capture_keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(Id::new("filter")));
@@ -725,8 +803,31 @@ impl eframe::App for TcpShowApp {
                         self.composer.open = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("请求收藏").clicked() {
+                        if ui.button("接口集合").clicked() {
                             self.library.browse();
+                        }
+                        self.tools_menu(ui);
+                        self.network.button(ui);
+                        self.rule_panel.button(ui, &self.rules);
+                        let waiting = self.store.ws.len();
+                        if waiting > 0
+                            && ui
+                                .button(RichText::new(format!("WS 断点 · {waiting}")).color(AMBER))
+                                .clicked()
+                        {
+                            self.ws_editor.open();
+                        }
+                        let n = self.rules.breaks.len();
+                        if n > 0
+                            && ui
+                                .button(
+                                    RichText::new(format!("等待断点 · {n}"))
+                                        .color(AMBER)
+                                        .strong(),
+                                )
+                                .clicked()
+                        {
+                            self.paused.open();
                         }
                     });
                 })
@@ -755,9 +856,9 @@ impl eframe::App for TcpShowApp {
                     if self.sys_proxy {
                         ui.weak("系统代理已开启");
                     }
-                    if self.exporting {
+                    if let Some(label) = self.file_task {
                         ui.spinner();
-                        ui.weak("正在导出 HAR");
+                        ui.weak(format!("正在{label}"));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(toast) = &self.toast {
@@ -788,7 +889,7 @@ impl eframe::App for TcpShowApp {
                     self.connection_panel(ui);
                 } else {
                     self.capture_toolbar(ui);
-                    self.split_view(ui, ctx);
+                    ui.push_id(("tab", self.tabs.id()), |ui| self.split_view(ui, ctx));
                 }
             });
         if let Some(message) = self.library.show(ctx, &mut self.composer) {
@@ -796,6 +897,20 @@ impl eframe::App for TcpShowApp {
         }
         if self.composer.open {
             self.connection.open = false;
+        }
+        self.compare.show(ctx);
+        if self.rule_panel.show(ctx, &self.rules) {
+            self.toast("代理规则已应用于新请求");
+        }
+        self.autosave.show(ctx, &self.store);
+        self.tool_windows(ctx);
+        self.paused.show(ctx, &self.rules.breaks);
+        self.ws_editor.show(ctx, &self.store.ws);
+        self.rpc_editor.show(ctx, &self.store.rpc_breaks);
+        self.save_dialog(ctx);
+        self.tab_dialog(ctx);
+        if let Some(message) = self.network.show(ctx) {
+            self.toast(message);
         }
         if let Some(popup) = self.popup.clone() {
             let mut close = false;
@@ -821,45 +936,53 @@ impl eframe::App for TcpShowApp {
 
 impl TcpShowApp {
     fn capture_toolbar(&mut self, ui: &mut egui::Ui) {
+        self.session_tabs(ui);
         ui.horizontal(|ui| {
-            ui.heading("会话列表");
-            ui.weak(if self.filter.trim().is_empty() {
+            let previous = self.mode;
+            ui.selectable_value(&mut self.mode, ListMode::Sequence, "时间顺序");
+            ui.selectable_value(&mut self.mode, ListMode::Structure, "结构树");
+            ui.selectable_value(&mut self.mode, ListMode::Timeline, "瀑布图");
+            if previous != self.mode {
+                self.scroll_selected = true;
+                self.seen_gen = 0;
+                self.sync_view();
+            }
+            ui.separator();
+            ui.weak(if self.filter.trim().is_empty() && !self.focus_filter() {
                 format!("{} 条", self.summaries.len())
             } else {
-                format!("{} / {} 条", self.summaries.len(), self.store.len())
+                format!("{} / {} 条", self.summaries.len(), self.tab_size())
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("更多", |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.exporting && !self.summaries.is_empty(),
-                            Button::new("导出当前结果为 HAR…"),
-                        )
-                        .clicked()
-                    {
-                        ui.close_menu();
-                        self.export_filtered();
-                    }
-                    if ui.button("清空全部会话").clicked() {
-                        self.clear_sessions();
-                        ui.close_menu();
-                    }
-                });
-                if ui
-                    .button(if self.recording {
-                        "暂停录制"
-                    } else {
-                        "继续录制"
-                    })
-                    .clicked()
-                {
-                    self.recording = !self.recording;
-                    self.store.set_recording(self.recording);
-                }
-                ui.checkbox(&mut self.follow, "跟随最新");
+                self.session_controls(ui);
             });
         });
         ui.horizontal(|ui| {
+            if !self.structure.focused.is_empty() {
+                if self.mode != ListMode::Structure
+                    && ui.checkbox(&mut self.structure.only, "仅看关注").changed()
+                {
+                    self.seen_gen = 0;
+                    self.sync_view();
+                }
+                ui.menu_button(format!("关注 · {}", self.structure.focused.len()), |ui| {
+                    ui.weak("点击主机可取消关注");
+                    let mut remove = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            for host in &self.structure.focused {
+                                if ui.button(host).clicked() {
+                                    remove = Some(host.clone());
+                                }
+                            }
+                        });
+                    if let Some(host) = remove {
+                        self.session_action(SessionAction::Focus(host));
+                        ui.close_menu();
+                    }
+                });
+            }
             let width = (ui.available_width() - 182.0).max(120.0);
             let changed = ui
                 .add(
@@ -868,31 +991,56 @@ impl TcpShowApp {
                         .hint_text("搜索主机、路径或状态码    ⌘F")
                         .desired_width(width),
                 )
+                .on_hover_text(
+                    "按内容查找可用 header:Cookie、reqbody:订单、respbody:error、note:联调",
+                )
                 .changed();
             if changed {
                 self.sync_view();
             }
             ui.menu_button("筛选条件", |ui| {
                 ui.weak("空格组合条件，减号排除");
-                for (name, example) in [
-                    ("POST 请求", "method:POST"),
-                    ("客户端错误 · 4xx", "status:4xx"),
-                    ("服务端错误 · 5xx", "status:5xx"),
-                    ("传输失败", "error:true"),
-                    ("JSON 响应", "type:json"),
-                ] {
-                    if ui.button(name).on_hover_text(example).clicked() {
-                        self.filter = example.to_owned();
-                        self.sync_view();
-                        ui.close_menu();
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("quick_filters")
+                    .max_height((ui.ctx().screen_rect().height() - 280.0).max(140.0))
+                    .show(ui, |ui| {
+                        for (name, example) in [
+                            ("POST 请求", "method:POST"),
+                            ("客户端错误 · 4xx", "status:4xx"),
+                            ("服务端错误 · 5xx", "status:5xx"),
+                            ("传输失败", "error:true"),
+                            ("JSON 响应", "type:json"),
+                            ("含备注的会话", "note:*"),
+                            ("AMF 响应", "type:amf"),
+                            ("耗时至少 1 秒", "minms:1000"),
+                            ("应用了网络工具或代理规则", "tools:true"),
+                            ("已关联客户端进程", "process:*"),
+                            ("TCP 转发", "scheme:tcp"),
+                            ("UDP 转发", "scheme:udp"),
+                            ("客户端 HTTP/2", "version:2"),
+                            ("gRPC 与 gRPC-Web", "grpc:true"),
+                            ("仅 gRPC-Web", "grpcweb:true"),
+                            ("gRPC 非零状态", "grpc:true -grpcstatus:0 error:true"),
+                            ("WebSocket 连接", "type:websocket"),
+                        ] {
+                            if ui.button(name).on_hover_text(example).clicked() {
+                                self.filter = example.to_owned();
+                                self.sync_view();
+                                ui.close_menu();
+                            }
+                        }
+                    });
             });
             if ui
-                .add_enabled(!self.filter.is_empty(), Button::new("重置"))
+                .add_enabled(
+                    !self.filter.is_empty() || self.focus_filter(),
+                    Button::new("重置"),
+                )
                 .clicked()
             {
                 self.filter.clear();
+                self.structure.only = false;
+                self.seen_gen = 0;
                 self.sync_view();
             }
         });
@@ -914,6 +1062,7 @@ impl TcpShowApp {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(left);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     self.request_table(ui);
                 },
             );
@@ -926,9 +1075,13 @@ impl TcpShowApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             ui.painter().rect_filled(
-                rect.shrink2(Vec2::new(2.0, 0.0)),
+                rect.shrink2(Vec2::new(5.0, 0.0)),
                 CornerRadius::ZERO,
-                Color32::from_rgb(0x3A, 0x3A, 0x3E),
+                if response.hovered() || response.dragged() {
+                    ACCENT
+                } else {
+                    BORDER
+                },
             );
             let right = (available.x - left - gap).max(280.0);
             ui.allocate_ui_with_layout(
@@ -936,6 +1089,7 @@ impl TcpShowApp {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(right);
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     self.detail_panel(ui, ctx);
                 },
             );
@@ -944,10 +1098,11 @@ impl TcpShowApp {
 
     fn request_table(&mut self, ui: &mut egui::Ui) {
         if self.summaries.is_empty() {
+            let filtered = !self.filter.trim().is_empty() || self.focus_filter();
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(if self.filter.trim().is_empty() {
+                    RichText::new(if !filtered {
                         "还没有请求"
                     } else {
                         "没有匹配的请求"
@@ -955,31 +1110,71 @@ impl TcpShowApp {
                     .size(16.0),
                 );
                 ui.add_space(6.0);
-                if self.filter.trim().is_empty() {
+                if !filtered {
                     if ui.button("连接设备").clicked() {
                         self.connection.open = true;
                     }
                 } else if ui.button("清除筛选").clicked() {
+                    self.structure.only = false;
+                    self.seen_gen = 0;
                     self.filter.clear();
                     self.sync_view();
                 }
             });
             return;
         }
+        let baseline = self.compare.baseline(self.tabs.id());
+        if self.mode == ListMode::Timeline {
+            let locate = std::mem::take(&mut self.scroll_selected);
+            if let Some(action) = timeline::show(
+                ui,
+                &self.summaries,
+                self.selected,
+                baseline,
+                self.follow,
+                locate,
+                self.tabs.is_live(),
+            ) {
+                self.session_action(action);
+            }
+            return;
+        }
+        if self.mode == ListMode::Structure {
+            let reveal = std::mem::take(&mut self.scroll_selected);
+            if let Some(action) =
+                self.structure
+                    .show(ui, &self.summaries, self.selected, reveal, baseline)
+            {
+                self.session_action(action);
+            }
+            return;
+        }
         let height = ui.available_height();
-        let rows = std::mem::take(&mut self.summaries);
-        let mut clicked = None;
-        let mut context_id = None;
-        let mut edit_id = None;
+        // Let the whole row, including its text, receive clicks and context menus.
+        ui.style_mut().interaction.selectable_labels = false;
+        let rows = &self.summaries;
+        let mut action = None;
         let selected = self.selected;
         let width = ui.available_width();
         let show_id = width >= 560.0;
         let show_size = width >= 650.0;
-        let show_type = width >= 830.0;
+        let show_process = width >= 560.0 && rows.iter().any(|row| row.process.is_some());
+        let has_grpc_web = rows.iter().any(|r| r.grpc && r.content_type == "grpc-web");
+        let show_version = width >= 560.0
+            && rows
+                .iter()
+                .any(|r| r.request_version == http::Version::HTTP_2 || r.grpc);
+        let show_type =
+            width >= if show_process { 915.0 } else { 830.0 } + if show_version { 58. } else { 0. };
         let columns = [
             ("#", Column::exact(40.0), show_id),
-            ("方法", Column::exact(55.0), true),
-            ("状态", Column::exact(40.0), true),
+            (
+                "方法",
+                Column::exact(if has_grpc_web { 78. } else { 55. }),
+                true,
+            ),
+            ("状态", Column::exact(40.0).clip(true), true),
+            ("协议", Column::exact(44.0), show_version),
             (
                 "主机",
                 Column::initial((width * 0.23).clamp(85.0, 200.0))
@@ -989,6 +1184,11 @@ impl TcpShowApp {
             ),
             ("路径", Column::remainder().clip(true), true),
             (
+                "进程",
+                Column::initial(93.).clip(true).resizable(true),
+                show_process,
+            ),
+            (
                 "类型",
                 Column::initial(96.0).clip(true).resizable(true),
                 show_type,
@@ -997,7 +1197,14 @@ impl TcpShowApp {
             ("耗时", Column::exact(60.0), true),
         ];
         let mut table = TableBuilder::new(ui)
-            .id_salt(("requests", show_id, show_size, show_type))
+            .id_salt((
+                "requests",
+                show_id,
+                show_size,
+                show_type,
+                show_process,
+                show_version,
+            ))
             .striped(true)
             .resizable(true)
             .stick_to_bottom(self.follow)
@@ -1035,27 +1242,70 @@ impl TcpShowApp {
                         });
                     }
                     row.col(|ui| {
-                        ui.label(
-                            RichText::new(&summary.method)
+                        let label = if summary.grpc && summary.content_type == "grpc-web" {
+                            "gRPC-Web"
+                        } else if summary.grpc {
+                            "gRPC"
+                        } else {
+                            &summary.method
+                        };
+                        let r = ui.label(
+                            RichText::new(label)
                                 .monospace()
                                 .color(method_color(&summary.method))
                                 .strong(),
                         );
+                        if matches!(summary.scheme.as_str(), "http" | "https") {
+                            r.on_hover_text(format!(
+                                "{}  ·  客户端 {:?}",
+                                summary.method, summary.request_version
+                            ));
+                        }
                     });
                     row.col(|ui| {
-                        ui.label(
+                        let response = ui.label(
                             RichText::new(status_label(summary))
                                 .monospace()
                                 .color(status_color(summary))
                                 .strong(),
                         );
+                        if let Some(code) = summary.grpc_status {
+                            response.on_hover_text(format!(
+                                "HTTP {}  ·  gRPC {code} {}",
+                                summary.status,
+                                crate::grpc::status_name(code)
+                            ));
+                        }
                     });
+                    if show_version {
+                        row.col(|ui| {
+                            if matches!(summary.scheme.as_str(), "https" | "http") {
+                                let version = match summary.request_version {
+                                    http::Version::HTTP_2 => "h2",
+                                    http::Version::HTTP_3 => "h3",
+                                    http::Version::HTTP_11 => "1.1",
+                                    http::Version::HTTP_10 => "1.0",
+                                    _ => "0.9",
+                                };
+                                ui.monospace(version)
+                                    .on_hover_text(format!("客户端 {:?}", summary.request_version));
+                            }
+                        });
+                    }
                     row.col(|ui| {
                         ui.label(&summary.host).on_hover_text(&summary.host);
                     });
                     row.col(|ui| {
                         ui.label(&summary.path).on_hover_text(&summary.path);
                     });
+                    if show_process {
+                        row.col(|ui| {
+                            if let Some(p) = &summary.process {
+                                ui.label(&p.name)
+                                    .on_hover_text(format!("{}  ·  PID {}", p.name, p.pid));
+                            }
+                        });
+                    }
                     if show_type {
                         row.col(|ui| {
                             ui.label(
@@ -1072,29 +1322,15 @@ impl TcpShowApp {
                         ui.monospace(format_duration(summary.duration));
                     });
                     if row.response().clicked() {
-                        clicked = Some(summary.id);
+                        action = Some(SessionAction::Select(summary.id));
                     }
                     row.response().context_menu(|ui| {
-                        if ui.button("编辑并发送…").clicked() {
-                            edit_id = Some(summary.id);
-                            ui.close_menu();
-                        }
-                        if ui.button("查看这条").clicked() {
-                            context_id = Some(summary.id);
-                            ui.close_menu();
-                        }
+                        action = session_menu(ui, summary, baseline);
                     });
                 });
             });
-        self.summaries = rows;
-        if let Some(id) = edit_id {
-            self.edit_capture(id);
-        }
-        if let Some(id) = clicked.or(context_id) {
-            self.selected = Some(id);
-            self.follow = false;
-            self.connection.open = false;
-            self.load_detail();
+        if let Some(action) = action {
+            self.session_action(action);
         }
     }
 
@@ -1106,9 +1342,36 @@ impl TcpShowApp {
             return;
         };
         let id = detail.id;
-        match self.inspector.show(ui, detail) {
+        match self
+            .inspector
+            .show(ui, detail, self.tabs.is_live().then_some(&self.store.ws))
+        {
+            Some(InspectorAction::Revalidate(kind)) => {
+                let store = self.viewed_store().clone();
+                match store.inspect(id, |s| self.repeat.open_validation(s, kind)) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => self.toast(error),
+                    None => self.toast("这条记录已移除"),
+                }
+            }
             Some(InspectorAction::EditRequest) => self.edit_capture(id),
+            Some(InspectorAction::RpcBreakpoint) => self
+                .rpc_editor
+                .open(&self.store.rpc_breaks, Some(&detail.url)),
+            Some(InspectorAction::ReplayRpc(n)) => self.session_action(SessionAction::ReplayRpc(
+                id,
+                n,
+                crate::grpc::descriptors::Current::get(ctx),
+            )),
             Some(InspectorAction::CopyCurl) => self.copy_curl(ctx),
+            Some(InspectorAction::Note(text)) => {
+                self.viewed_store().finish(id, |s| s.capture.notes = text);
+                self.seen_gen = 0;
+                self.sync_view();
+            }
+            Some(InspectorAction::SaveBody(side)) => {
+                self.session_action(SessionAction::SaveBody(id, side))
+            }
             None => {}
         }
     }
@@ -1126,8 +1389,20 @@ impl TcpShowApp {
 }
 
 fn status_label(summary: &Summary) -> String {
+    if let Some(code) = summary.grpc_status {
+        return if code == 0 {
+            "OK".into()
+        } else {
+            format!("#{code}")
+        };
+    }
     if summary.has_error && summary.status == 0 {
         "ERR".into()
+    } else if summary.status == 0
+        && summary.duration.is_some()
+        && matches!(summary.scheme.as_str(), "tcp" | "udp")
+    {
+        "结束".into()
     } else if summary.status == 0 {
         "...".into()
     } else {

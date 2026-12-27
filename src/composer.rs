@@ -1,4 +1,11 @@
+mod assertions;
+mod auth;
+mod batch;
+pub(crate) use batch::{Batch, BatchItem};
+mod environment;
 mod query;
+
+pub use assertions::Assertion;
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +30,10 @@ pub struct Draft {
     pub url: String,
     pub headers: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertions: Vec<Assertion>,
+    #[serde(default, skip_serializing_if = "auth::Auth::is_none")]
+    pub(crate) auth: auth::Auth,
 }
 
 impl Default for Draft {
@@ -32,6 +43,8 @@ impl Default for Draft {
             url: String::new(),
             headers: String::new(),
             body: String::new(),
+            assertions: Vec::new(),
+            auth: auth::Auth::None,
         }
     }
 }
@@ -41,7 +54,20 @@ fn managed_header(name: &str) -> bool {
 }
 
 impl Draft {
+    pub(crate) fn temporary_auth(&self) -> bool {
+        self.auth.temporary()
+    }
+
     pub fn from_session(session: &Session) -> Result<Self, String> {
+        if session.is_grpc() {
+            return Err("gRPC 消息不能作为普通 HTTP 请求发送。".into());
+        }
+        if session.is_stream() {
+            return Err("端口转发没有可编辑的 HTTP 请求。".into());
+        }
+        if session.status == 101 {
+            return Err("WebSocket 升级请求不能作为普通 HTTP 请求发送。".into());
+        }
         if session.method == "CONNECT" {
             return Err("隧道连接没有可编辑的 HTTP 请求。".into());
         }
@@ -89,11 +115,16 @@ impl Draft {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // Capture data, including imported archives, must not gain access to
+        // the selected environment merely by containing template syntax.
+        let literal = |s: &str| s.replace("{{", "{{{{");
         Ok(Self {
             method: session.method.clone(),
-            url: session.url.clone(),
-            headers,
-            body: body.into(),
+            url: literal(&session.url),
+            headers: literal(&headers),
+            body: literal(body),
+            assertions: Vec::new(),
+            auth: auth::Auth::None,
         })
     }
 
@@ -108,7 +139,7 @@ impl Draft {
             return Err("请填写完整的 HTTP 或 HTTPS 地址。".into());
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err("请将身份凭据填写到请求头，再移除 URL 中的用户名和密码。".into());
+            return Err("请在认证页配置身份凭据，再移除 URL 中的用户名和密码。".into());
         }
         let mut request = Request::new(method, url);
         for (index, line) in self.headers.lines().enumerate() {
@@ -122,9 +153,7 @@ impl Draft {
             let name = HeaderName::from_bytes(name.trim().as_bytes())
                 .map_err(|_| format!("第 {line_no} 行请求头的名称无效。"))?;
             if managed_header(name.as_str()) {
-                return Err(format!(
-                    "第 {line_no} 行的 {name} 由客户端管理，请移除此行。"
-                ));
+                return Err(format!("第 {line_no} 行的请求头由客户端管理，请移除此行。"));
             }
             let value = HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes())
                 .map_err(|_| format!("第 {line_no} 行请求头的值无效。"))?;
@@ -140,9 +169,35 @@ impl Draft {
     }
 }
 
+struct Prepared {
+    request: Request,
+    title: String,
+    assertions: Vec<Assertion>,
+    mask: environment::Mask,
+    resolved: Option<std::net::IpAddr>,
+}
+
+impl Prepared {
+    fn resolve(mut self, dns: &crate::dns::Overrides) -> Self {
+        self.resolved = self
+            .request
+            .url()
+            .domain()
+            .and_then(|host| dns.resolve(host));
+        self
+    }
+    fn destination(&self) -> String {
+        match self.resolved {
+            Some(ip) => format!("{}   ·   DNS → {ip}", self.title),
+            None => self.title.clone(),
+        }
+    }
+}
+
 struct Reply {
     title: String,
     status: http::StatusCode,
+    version: http::Version,
     elapsed: Duration,
     size: usize,
     truncated: bool,
@@ -150,11 +205,23 @@ struct Reply {
     headers: String,
     body: String,
     preview_end: usize,
+    report: assertions::Report,
 }
 
-async fn send(request: Request) -> Result<Reply, String> {
-    let title = format!("{} {}", request.method(), request.url());
-    let client = Client::builder()
+async fn send(plan: Prepared) -> Result<Reply, String> {
+    let title = plan.destination();
+    let Prepared {
+        request,
+        assertions,
+        mask,
+        resolved,
+        ..
+    } = plan;
+    let mut client = Client::builder();
+    if let (Some(ip), Some(host)) = (resolved, request.url().domain()) {
+        client = client.resolve(host, (ip, 0).into());
+    }
+    let client = client
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -164,9 +231,10 @@ async fn send(request: Request) -> Result<Reply, String> {
     let started = Instant::now();
     let mut response = client.execute(request).await.map_err(|e| {
         let err = anyhow::Error::new(e.without_url());
-        format!("发送失败：{err:#}")
+        mask.apply(format!("发送失败：{err:#}"))
     })?;
     let status = response.status();
+    let version = response.version();
     let headers: Vec<_> = response
         .headers()
         .iter()
@@ -197,16 +265,65 @@ async fn send(request: Request) -> Result<Reply, String> {
             }
             Ok(None) => break,
             Err(e) => {
-                read_error = Some(format!(
+                read_error = Some(mask.apply(format!(
                     "响应正文接收中断：{:#}",
                     anyhow::Error::new(e.without_url())
-                ));
+                )));
                 break;
             }
         }
     }
     let elapsed = started.elapsed();
-    let body = decode_for_display(&headers, &data);
+    let size = data.len();
+    let complete = !truncated && read_error.is_none();
+    // Validate original decoded text, never the pretty-printed or hex preview.
+    let encodings = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(',').map(str::trim))
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("identity"));
+    for encoding in encodings.rev() {
+        if data.is_empty() {
+            break;
+        }
+        let Some(decoded) = crate::store::decode_one(encoding, &data) else {
+            if complete {
+                read_error = Some("响应正文无法解码。".into());
+            }
+            break;
+        };
+        data = decoded;
+        if data.len() > DISPLAY_CAP {
+            truncated = true;
+            data.truncate(DISPLAY_CAP);
+            break;
+        }
+    }
+    let text = if truncated {
+        Err("正文已截断，无法验证完整内容")
+    } else if read_error.is_some() {
+        Err("正文接收或解码失败")
+    } else {
+        std::str::from_utf8(&data)
+            .ok()
+            .filter(|s| !s.contains('\0'))
+            .ok_or("正文不是 UTF-8 文本")
+    };
+    let mut report = assertions::Report::evaluate(
+        &assertions,
+        assertions::Received {
+            status,
+            headers: &headers,
+            elapsed: complete.then_some(elapsed),
+            body: text,
+        },
+    );
+    report.redact(&mask);
+    let display_headers: Vec<_> = headers
+        .into_iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .collect();
+    let body = mask.apply(decode_for_display(&display_headers, &data));
     let preview_end = body
         .char_indices()
         .nth(50_000)
@@ -214,14 +331,48 @@ async fn send(request: Request) -> Result<Reply, String> {
     Ok(Reply {
         title,
         status,
+        version,
         elapsed,
-        size: data.len(),
-        headers: header_text,
+        size,
+        headers: mask.apply(header_text),
         body,
         preview_end,
         truncated,
         read_error,
+        report,
     })
+}
+
+type Pending = oneshot::Receiver<Result<Reply, String>>;
+
+// Dropping the receiver cancels an in-flight request in both the editor and the collection runner.
+fn dispatch(request: Prepared, ctx: &Context) -> Result<Pending, String> {
+    let (mut tx, rx) = oneshot::channel();
+    let ctx = ctx.clone();
+    let worker = std::thread::Builder::new()
+        .name("tcpshow-request".into())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => None,
+                        result = send(request) => Some(result),
+                    }
+                }),
+                Err(e) => Some(Err(format!("启动请求失败：{e}"))),
+            };
+            if let Some(result) = result {
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            }
+        });
+    worker
+        .map(|_| rx)
+        .map_err(|e| format!("启动请求失败 · {e}"))
 }
 
 pub enum ComposerAction {
@@ -238,24 +389,44 @@ const ACCENT: Color32 = Color32::from_rgb(0x71, 0xd9, 0xbc);
 enum RequestTab {
     #[default]
     Params,
+    Auth,
     Headers,
     Body,
+    Assertions,
+    Preview,
+}
+
+#[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
+enum ResponseTab {
+    #[default]
+    Body,
+    Headers,
+    Assertions,
 }
 
 #[derive(Default)]
 pub struct Composer {
+    pub(crate) dns: crate::dns::Overrides,
+    reveal: bool,
     pub open: bool,
     pub draft: Draft,
     request_tab: RequestTab,
     query: query::QueryEditor,
+    environments: environment::Environments,
     narrow_response: bool,
-    view_headers: bool,
-    pending: Option<oneshot::Receiver<Result<Reply, String>>>,
+    response_tab: ResponseTab,
+    pending: Option<Pending>,
     result: Option<Result<Reply, String>>,
 }
 
 impl Composer {
+    pub fn manage_environments(&mut self) {
+        self.open = true;
+        self.environments.open();
+    }
+
     pub fn load(&mut self, draft: Draft) {
+        self.reveal = false;
         self.pending = None;
         self.result = None;
         self.request_tab = if draft.body.is_empty() {
@@ -264,49 +435,26 @@ impl Composer {
             RequestTab::Body
         };
         self.narrow_response = false;
-        self.view_headers = false;
+        self.response_tab = ResponseTab::Body;
         self.draft = draft;
         self.open = true;
     }
 
     fn start(&mut self, ctx: &Context) {
-        let request = match self.draft.clone().into_request() {
+        let request = match self.environments.prepare(&self.draft) {
             Ok(request) => request,
             Err(message) => {
                 self.result = Some(Err(message));
                 return;
             }
         };
-        let (mut tx, rx) = oneshot::channel();
-        let ctx = ctx.clone();
-        let worker = std::thread::Builder::new()
-            .name("tcpshow-request".into())
-            .spawn(move || {
-                let result = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime.block_on(async {
-                        tokio::select! {
-                            biased;
-                            _ = tx.closed() => None,
-                            result = send(request) => Some(result),
-                        }
-                    }),
-                    Err(e) => Some(Err(format!("启动请求失败：{e}"))),
-                };
-                if let Some(result) = result {
-                    let _ = tx.send(result);
-                    ctx.request_repaint();
-                }
-            });
-        match worker {
-            Ok(_) => {
+        match dispatch(request.resolve(&self.dns), ctx) {
+            Ok(rx) => {
                 self.pending = Some(rx);
                 self.result = None;
-                self.view_headers = false;
+                self.response_tab = ResponseTab::Body;
             }
-            Err(e) => self.result = Some(Err(format!("启动请求失败：{e}"))),
+            Err(e) => self.result = Some(Err(e)),
         }
     }
 
@@ -314,6 +462,12 @@ impl Composer {
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Ok(result) => {
+                    if result
+                        .as_ref()
+                        .is_ok_and(|r| r.report.passed < r.report.total)
+                    {
+                        self.response_tab = ResponseTab::Assertions;
+                    }
                     self.result = Some(result);
                     self.pending = None;
                 }
@@ -331,11 +485,13 @@ impl Composer {
         let mut action = None;
         ui.horizontal(|ui| {
             ui.heading("HTTP 请求");
+            ui.separator();
+            self.environments.toolbar(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("打开收藏").clicked() {
+                if ui.button("接口集合").clicked() {
                     action = Some(ComposerAction::Library);
                 }
-                if ui.button("保存到收藏").clicked() {
+                if ui.button("保存到集合").clicked() {
                     action = Some(ComposerAction::Save);
                 }
                 if ui.button("新建").clicked() {
@@ -370,7 +526,7 @@ impl Composer {
                 [url_width, 32.0],
                 TextEdit::singleline(&mut self.draft.url)
                     .font(egui::TextStyle::Monospace)
-                    .hint_text("https://example.com/api"),
+                    .hint_text("https://example.com/api 或 {{baseUrl}}/api"),
             );
             if self.pending.is_some() {
                 if ui
@@ -411,6 +567,7 @@ impl Composer {
                 }
             });
         }
+        self.environments.dialog(ui.ctx());
         action
     }
 
@@ -419,21 +576,53 @@ impl Composer {
         ui.horizontal_wrapped(|ui| {
             for (tab, title) in [
                 (RequestTab::Params, "查询参数"),
+                (RequestTab::Auth, "认证"),
                 (RequestTab::Headers, "请求头"),
                 (RequestTab::Body, "正文"),
+                (RequestTab::Assertions, "断言"),
+                (RequestTab::Preview, "预览"),
             ] {
                 ui.selectable_value(&mut self.request_tab, tab, title);
             }
         });
         ui.separator();
-        if matches!(self.request_tab, RequestTab::Params) {
-            self.query.show(ui, &mut self.draft.url);
-            return;
-        }
-        let (field, hint) = if matches!(self.request_tab, RequestTab::Headers) {
-            (&mut self.draft.headers, "Content-Type: application/json")
-        } else {
-            (&mut self.draft.body, "输入 JSON 或 UTF-8 文本")
+        let (field, hint) = match self.request_tab {
+            RequestTab::Params => return self.query.show(ui, &mut self.draft.url),
+            RequestTab::Auth => {
+                ScrollArea::vertical()
+                    .id_salt("request_auth")
+                    .show(ui, |ui| self.draft.auth.edit(ui, &mut self.reveal));
+                return;
+            }
+            RequestTab::Assertions => return assertions::editor(ui, &mut self.draft.assertions),
+            RequestTab::Preview => {
+                match self.environments.preview(&self.draft, &self.dns) {
+                    Ok(preview) => {
+                        ui.small("发送前预览 · 认证页凭据和秘密变量已隐藏。");
+                        let mut text = preview.as_str();
+                        if let Some((end, _)) = preview.char_indices().nth(50_000) {
+                            text = &preview[..end];
+                            ui.weak("仅预览前 50,000 个字符。");
+                        }
+                        ScrollArea::vertical()
+                            .id_salt("compose_preview")
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::multiline(&mut text)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .frame(false),
+                                );
+                            });
+                    }
+                    Err(err) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                    }
+                }
+                return;
+            }
+            RequestTab::Headers => (&mut self.draft.headers, "Content-Type: application/json"),
+            RequestTab::Body => (&mut self.draft.body, "输入 JSON 或 UTF-8 文本"),
         };
         ScrollArea::vertical()
             .id_salt(("compose_input", self.request_tab))
@@ -460,7 +649,7 @@ impl Composer {
             return;
         }
         match &self.result {
-            Some(Ok(reply)) => reply.show(ui, &mut self.view_headers),
+            Some(Ok(reply)) => reply.show(ui, &mut self.response_tab),
             Some(Err(message)) => {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, message);
@@ -487,7 +676,7 @@ fn pane(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 }
 
 impl Reply {
-    fn show(&self, ui: &mut Ui, show_headers: &mut bool) {
+    fn show(&self, ui: &mut Ui, tab: &mut ResponseTab) {
         ui.horizontal_wrapped(|ui| {
             let color = if self.status.is_success() {
                 ACCENT
@@ -501,6 +690,7 @@ impl Reply {
                     .color(color),
             );
             ui.separator();
+            ui.weak(format!("{:?}", self.version));
             ui.label(format_duration(Some(self.elapsed)));
             let size = format_bytes(self.size as u64);
             ui.label(if self.truncated {
@@ -515,10 +705,23 @@ impl Reply {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(show_headers, false, "正文");
-            ui.selectable_value(show_headers, true, "响应头");
-            if ui.small_button("复制").clicked() {
-                ui.ctx().copy_text(if *show_headers {
+            ui.selectable_value(tab, ResponseTab::Body, "正文");
+            ui.selectable_value(tab, ResponseTab::Headers, "响应头");
+            if self.report.total > 0 {
+                let color = if self.report.passed == self.report.total {
+                    ACCENT
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                let label = format!("断言 {}/{}", self.report.passed, self.report.total);
+                ui.selectable_value(
+                    tab,
+                    ResponseTab::Assertions,
+                    RichText::new(label).color(color),
+                );
+            }
+            if *tab != ResponseTab::Assertions && ui.small_button("复制").clicked() {
+                ui.ctx().copy_text(if *tab == ResponseTab::Headers {
                     self.headers.clone()
                 } else {
                     self.body.clone()
@@ -526,24 +729,28 @@ impl Reply {
             }
         });
         ui.separator();
-        let mut text = if *show_headers {
+        if *tab == ResponseTab::Assertions {
+            return self.report.show(ui);
+        }
+        let show_headers = *tab == ResponseTab::Headers;
+        let mut text = if show_headers {
             self.headers.as_str()
         } else {
             &self.body[..self.preview_end]
         };
         if text.is_empty() {
-            ui.weak(if *show_headers {
+            ui.weak(if show_headers {
                 "无响应头"
             } else {
                 "无响应正文"
             });
             return;
         }
-        if !*show_headers && self.preview_end < self.body.len() {
+        if !show_headers && self.preview_end < self.body.len() {
             ui.weak("显示前 50,000 个字符，可复制已保留的内容。");
         }
         ScrollArea::vertical()
-            .id_salt(("compose_output", *show_headers))
+            .id_salt(("compose_output", show_headers))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add(
@@ -629,6 +836,18 @@ mod tests {
             input.headers,
             "Content-Type: application/json\nX-Multi: one\nX-Multi: two"
         );
+        session.req_body = b"{{token}}".to_vec();
+        session.req_size = session.req_body.len() as u64;
+        let captured = Draft::from_session(&session).unwrap();
+        let plan = environment::plain(&captured);
+        assert_eq!(
+            plan.request.body().unwrap().as_bytes().unwrap(),
+            b"{{token}}"
+        );
+        session.content_type = "application/grpc".into();
+        assert!(Draft::from_session(&session).is_err());
+        session.content_type.clear();
+        session.req_size = 2;
         session.req_truncated = true;
         assert!(Draft::from_session(&session).is_err());
         session.req_truncated = false;
@@ -662,8 +881,10 @@ mod tests {
             method: "POST".into(),
             headers: "X-Item: one\nX-Item: two:more".into(),
             body: "hello".into(),
+            assertions: Vec::new(),
+            auth: auth::Auth::None,
         };
-        let reply = send(input.into_request().unwrap()).await.unwrap();
+        let reply = send(environment::plain(&input)).await.unwrap();
         assert_eq!(reply.status, 307);
         assert!(reply.headers.contains("location: /elsewhere"));
         assert!(reply.body.contains("\"a\": 1"));
@@ -690,7 +911,7 @@ mod tests {
                 .unwrap();
             stream.get_mut().write_all(&vec![b'a'; size]).await.unwrap();
         });
-        let reply = send(draft(&url).into_request().unwrap()).await.unwrap();
+        let reply = send(environment::plain(&draft(&url))).await.unwrap();
         assert_eq!(reply.size, DISPLAY_CAP);
         assert_eq!(reply.body.len(), DISPLAY_CAP);
         assert_eq!(reply.preview_end, 50_000);

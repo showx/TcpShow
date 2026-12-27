@@ -11,13 +11,28 @@ struct Clause {
 
 enum Term {
     Keyword(String),
+    Note(String),
+    Body {
+        request: bool,
+        pattern: regex::Regex,
+    },
+    Header(String),
     Method(String),
     Host(String),
+    Process(String),
+    Pid(u32),
+    Version(http::Version),
+    Grpc(bool),
+    GrpcWeb(bool),
+    GrpcStatus(u32),
     Path(String),
+    ExactPath(String),
     ContentType(String),
     Scheme(String),
     Status(RangeInclusive<u16>),
     Error(bool),
+    Tools(bool),
+    MinMillis(u64),
 }
 
 impl Query {
@@ -47,14 +62,50 @@ impl Term {
         };
         let field = field.to_ascii_lowercase();
         match field.as_str() {
-            "method" | "host" | "path" | "type" | "scheme" | "status" | "error"
+            "method" | "host" | "path" | "pathis" | "type" | "scheme" | "status" | "error"
+            | "minms" | "tools" | "process" | "pid" | "version" | "grpc" | "grpcweb"
+            | "grpcstatus" | "note" | "reqbody" | "respbody" | "header"
                 if value.is_empty() =>
             {
                 Err(format!("请输入 {field}: 后面的值"))
             }
             "method" => Ok(Self::Method(value.into())),
+            "note" => Ok(Self::Note(value.into())),
+            "header" => Ok(Self::Header(value.into())),
+            "reqbody" | "respbody" => Ok(Self::Body {
+                request: field == "reqbody",
+                pattern: regex::RegexBuilder::new(&regex::escape(value))
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|_| "正文查找词过长".to_owned())?,
+            }),
             "host" => Ok(Self::Host(value.into())),
+            "process" => Ok(Self::Process(value.into())),
+            "version" => match value.to_ascii_lowercase().trim_start_matches("http/") {
+                "2" | "2.0" | "h2" => Ok(Self::Version(http::Version::HTTP_2)),
+                "1.1" => Ok(Self::Version(http::Version::HTTP_11)),
+                "1.0" => Ok(Self::Version(http::Version::HTTP_10)),
+                "3" | "3.0" => Ok(Self::Version(http::Version::HTTP_3)),
+                _ => Err("客户端协议版本可用 version:2 或 version:1.1".into()),
+            },
+            "grpc" if value.eq_ignore_ascii_case("true") => Ok(Self::Grpc(true)),
+            "grpc" if value.eq_ignore_ascii_case("false") => Ok(Self::Grpc(false)),
+            "grpc" => Err("gRPC 条件可用 grpc:true 或 grpc:false".into()),
+            "grpcweb" if value.eq_ignore_ascii_case("true") => Ok(Self::GrpcWeb(true)),
+            "grpcweb" if value.eq_ignore_ascii_case("false") => Ok(Self::GrpcWeb(false)),
+            "grpcweb" => Err("gRPC-Web 条件可用 grpcweb:true 或 grpcweb:false".into()),
+            "grpcstatus" => value
+                .parse()
+                .map(Self::GrpcStatus)
+                .map_err(|_| "请填写 gRPC 状态码，例如 grpcstatus:0".into()),
+            "pid" => value
+                .parse()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Pid)
+                .ok_or_else(|| "进程 PID 请填写正整数，例如 pid:123".into()),
             "path" => Ok(Self::Path(value.into())),
+            "pathis" => Ok(Self::ExactPath(value.into())),
             "type" => Ok(Self::ContentType(value.into())),
             "scheme" => Ok(Self::Scheme(value.into())),
             "status" => status_range(value).map(Self::Status).ok_or_else(|| {
@@ -63,6 +114,13 @@ impl Term {
             "error" if value.eq_ignore_ascii_case("true") => Ok(Self::Error(true)),
             "error" if value.eq_ignore_ascii_case("false") => Ok(Self::Error(false)),
             "error" => Err("错误条件可用 error:true 或 error:false".into()),
+            "tools" if value.eq_ignore_ascii_case("true") => Ok(Self::Tools(true)),
+            "tools" if value.eq_ignore_ascii_case("false") => Ok(Self::Tools(false)),
+            "tools" => Err("网络工具和代理规则可用 tools:true 或 tools:false".into()),
+            "minms" => value
+                .parse()
+                .map(Self::MinMillis)
+                .map_err(|_| "最短耗时请填写非负整数毫秒，例如 minms:1000".into()),
             _ => Ok(Self::Keyword(word.into())),
         }
     }
@@ -70,12 +128,50 @@ impl Term {
     fn matches(&self, session: &Session) -> bool {
         match self {
             Self::Method(value) => session.method.eq_ignore_ascii_case(value),
+            Self::Note(value) => {
+                if value == "*" {
+                    !session.capture.notes.is_empty()
+                } else {
+                    contains(&session.capture.notes, value)
+                }
+            }
+            Self::Header(value) => session
+                .req_headers
+                .iter()
+                .chain(&session.resp_headers)
+                .any(|(k, v)| contains(k, value) || contains(v, value)),
+            Self::Body { request, pattern } => pattern.is_match(if *request {
+                &session.req_display
+            } else {
+                &session.resp_display
+            }),
             Self::Scheme(value) => session.scheme.eq_ignore_ascii_case(value),
+            Self::Process(value) => session
+                .capture
+                .process
+                .as_ref()
+                .is_some_and(|p| value == "*" || contains(&p.name, value)),
+            Self::Pid(id) => session
+                .capture
+                .process
+                .as_ref()
+                .is_some_and(|p| p.pid == *id),
             Self::Host(value) => contains(&session.host, value),
             Self::Path(value) => contains(&session.path, value),
+            Self::ExactPath(value) => session.path.split('?').next() == Some(value.as_str()),
             Self::ContentType(value) => contains(&session.content_type, value),
             Self::Status(range) => range.contains(&session.status),
-            Self::Error(value) => session.error.is_empty() != *value,
+            Self::Version(value) => {
+                !session.is_stream() && session.capture.request_version == *value
+            }
+            Self::Grpc(value) => session.is_grpc() == *value,
+            Self::GrpcWeb(value) => session.is_grpc_web() == *value,
+            Self::GrpcStatus(value) => session.grpc_status() == Some(*value),
+            Self::Error(value) => session.has_error() == *value,
+            Self::Tools(value) => session.capture.tools.is_empty() != *value,
+            Self::MinMillis(ms) => session
+                .duration
+                .is_some_and(|d| d.as_millis() >= u128::from(*ms)),
             Self::Keyword(value) => {
                 [
                     &session.method,

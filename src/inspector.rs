@@ -1,3 +1,14 @@
+mod amf;
+mod grpc;
+mod header_fields;
+mod parameters;
+mod payload;
+mod split;
+mod validate;
+mod websocket;
+mod xml_tree;
+pub(crate) use validate::{validate_file, Kind as ValidationKind};
+
 use egui::text::{CCursor, LayoutJob};
 use egui::{Align, Color32, FontId, Label, RichText, ScrollArea, TextEdit, TextFormat, Ui};
 
@@ -8,8 +19,13 @@ const TEAL: Color32 = Color32::from_rgb(95, 218, 193);
 const MUTED: Color32 = Color32::from_rgb(157, 177, 192);
 
 pub enum InspectorAction {
+    Revalidate(ValidationKind),
+    RpcBreakpoint,
+    ReplayRpc(usize),
+    Note(String),
     EditRequest,
     CopyCurl,
+    SaveBody(bool),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -18,11 +34,45 @@ enum Tab {
     #[default]
     Response,
     Timing,
+    Split,
+    Frames,
+    Grpc,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+enum View {
+    #[default]
+    Body,
+    Headers,
+    HeaderFields,
+    XmlTree,
+    Parameters,
+    Cookies,
+    Protobuf,
+    Amf,
+    Hex,
+    Validate,
+}
+
+#[derive(Default)]
 pub struct Inspector {
+    amf: amf::Viewer,
+    split: split::Viewer,
+    note: Option<(u64, String)>,
     tab: Tab,
-    headers: bool,
+    request_view: View,
+    response_view: View,
+    fields: parameters::Fields,
+    header_fields: header_fields::Viewer,
+    xml_tree: xml_tree::Viewer,
+    frames: websocket::Viewer,
+    grpc: grpc::Viewer,
+    body: Body,
+    payload: payload::Viewer,
+    validation: validate::Viewer,
+}
+
+struct Body {
     wrap: bool,
     source: Option<(u64, Tab, u64)>,
     page: usize,
@@ -33,11 +83,9 @@ pub struct Inspector {
     jump: bool,
 }
 
-impl Default for Inspector {
+impl Default for Body {
     fn default() -> Self {
         Self {
-            tab: Tab::Response,
-            headers: false,
             wrap: true,
             source: None,
             page: 0,
@@ -51,8 +99,43 @@ impl Default for Inspector {
 }
 
 impl Inspector {
-    pub fn show(&mut self, ui: &mut Ui, detail: &Detail) -> Option<InspectorAction> {
+    pub fn suspend(&mut self) {
+        self.validation.cancel_pending();
+    }
+
+    pub fn validate_response(&mut self) {
+        self.validate_as(ValidationKind::Auto);
+    }
+
+    pub fn validate_as(&mut self, kind: ValidationKind) {
+        self.validation.reset(kind);
+        self.tab = Tab::Response;
+        self.response_view = View::Validate;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        detail: &Detail,
+        broker: Option<&crate::ws_edit::Broker>,
+    ) -> Option<InspectorAction> {
         let mut action = None;
+        let ws = detail.websocket.as_deref();
+        if self.frames.bind(ws.map(|_| detail.id)) {
+            if ws.is_some() {
+                self.tab = Tab::Frames;
+            } else if self.tab == Tab::Frames {
+                self.tab = Tab::Response;
+            }
+        }
+        let grpc = detail.grpc.as_deref();
+        if self.grpc.bind(grpc.map(|_| detail.id)) {
+            if grpc.is_some() {
+                self.tab = Tab::Grpc;
+            } else if self.tab == Tab::Grpc {
+                self.tab = Tab::Response;
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("#{}", detail.id))
@@ -64,7 +147,7 @@ impl Inspector {
                     .strong()
                     .color(TEAL),
             );
-            if ui.small_button("编辑并发送…").clicked() {
+            if detail.editable && ui.small_button("编辑并发送…").clicked() {
                 action = Some(InspectorAction::EditRequest);
             }
             ui.menu_button("复制", |ui| {
@@ -72,12 +155,60 @@ impl Inspector {
                     ui.ctx().copy_text(detail.url.clone());
                     ui.close_menu();
                 }
-                if ui.button("cURL").clicked() {
+                if detail.editable && ui.button("cURL").clicked() {
                     action = Some(InspectorAction::CopyCurl);
                     ui.close_menu();
                 }
             });
+            if ui
+                .small_button(if detail.notes.is_empty() {
+                    "添加备注…"
+                } else {
+                    "编辑备注…"
+                })
+                .clicked()
+            {
+                self.note = Some((detail.id, detail.notes.clone()));
+            }
         });
+        if let Some((id, text)) = &mut self.note {
+            if *id != detail.id {
+                self.note = None;
+            } else {
+                ScrollArea::vertical()
+                    .id_salt(("session_note", detail.id))
+                    .max_height(88.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(text)
+                                .desired_rows(2)
+                                .char_limit(4096)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                let close = ui
+                    .horizontal_wrapped(|ui| {
+                        if ui.small_button("应用").clicked() {
+                            action = Some(InspectorAction::Note(text.trim().to_owned()));
+                            return true;
+                        }
+                        let cancel = ui.small_button("取消").clicked();
+                        ui.weak("保存为新会话文件可保留备注");
+                        cancel
+                    })
+                    .inner;
+                if close {
+                    self.note = None;
+                }
+            }
+        } else if !detail.notes.is_empty() {
+            ui.add(
+                Label::new(RichText::new(format!("备注  {}", detail.notes)).color(TEAL))
+                    .truncate()
+                    .selectable(true),
+            )
+            .on_hover_text(&detail.notes);
+        }
         ui.add(
             Label::new(RichText::new(&detail.url).monospace().strong())
                 .truncate()
@@ -85,50 +216,158 @@ impl Inspector {
         )
         .on_hover_text(&detail.url);
         ui.colored_label(MUTED, &detail.meta);
+        if let Some(p) = &detail.process {
+            ui.colored_label(TEAL, format!("客户端  {}  ·  PID {}", p.name, p.pid));
+        }
+        if !detail.tools.is_empty() {
+            ui.colored_label(TEAL, &detail.tools);
+        }
         if !detail.error.is_empty() {
             ui.colored_label(Color32::LIGHT_RED, &detail.error);
         }
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if grpc.is_some() {
+                ui.selectable_value(&mut self.tab, Tab::Grpc, "gRPC 消息");
+            }
+            if let Some(log) = ws {
+                ui.selectable_value(
+                    &mut self.tab,
+                    Tab::Frames,
+                    format!("WebSocket · {} 帧", log.total),
+                );
+            }
             for (tab, label) in [
-                (Tab::Response, "响应"),
-                (Tab::Request, "请求"),
+                (Tab::Response, if detail.stream { "接收" } else { "响应" }),
+                (Tab::Request, if detail.stream { "发送" } else { "请求" }),
+                (Tab::Split, "同屏"),
                 (Tab::Timing, "耗时"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
         });
+        if self.tab != Tab::Response || ws.is_some() || grpc.is_some() || detail.stream {
+            self.validation.cancel_pending();
+        }
+        if let (Tab::Frames, Some(log)) = (self.tab, ws) {
+            self.frames.show(ui, log, broker);
+            return action;
+        }
+        if let (Tab::Grpc, Some(exchange)) = (self.tab, grpc) {
+            self.grpc.show(ui, exchange, &mut self.body, &mut action);
+            return action;
+        }
+        if self.tab == Tab::Split {
+            self.split.show(ui, detail);
+            return action;
+        }
         if self.tab == Tab::Timing {
             ui.add_space(6.0);
-            for line in detail.timing.lines() {
-                ui.label(line);
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("network_timing")
+                .show(ui, |ui| {
+                    for line in detail.timing.lines() {
+                        ui.label(line);
+                    }
+                });
             return action;
         }
 
-        let (body, head, clipped) = if self.tab == Tab::Response {
+        let (view, body, head, clipped) = if self.tab == Tab::Response {
             (
+                if ws.is_some() {
+                    &mut self.frames.response
+                } else if grpc.is_some() {
+                    &mut self.grpc.response
+                } else {
+                    &mut self.response_view
+                },
                 &detail.resp_body_full,
                 &detail.resp_head,
                 detail.resp_truncated,
             )
         } else {
             (
+                if ws.is_some() {
+                    &mut self.frames.request
+                } else if grpc.is_some() {
+                    &mut self.grpc.request
+                } else {
+                    &mut self.request_view
+                },
                 &detail.req_body_full,
                 &detail.req_head,
                 detail.req_truncated,
             )
         };
+        let ordinary = !detail.stream && ws.is_none() && grpc.is_none();
+        let xml = ordinary && xml_tree::supports(head, body);
+        let structured = !detail.stream && header_fields::supports(head);
+        let protobuf = ordinary && self.payload.offer_protobuf(detail.id, self.tab, head, view);
+        let amf = ordinary
+            && (amf::supports(head)
+                || parameters::headers(head, "content-type").any(|s| {
+                    s.split(';')
+                        .next()
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/octet-stream"))
+                }));
+        if (*view == View::Protobuf && !protobuf)
+            || (*view == View::XmlTree && !xml)
+            || (*view == View::HeaderFields && !structured)
+            || (*view == View::Amf && !amf)
+            || (*view == View::Validate && (!ordinary || self.tab != Tab::Response))
+            || (*view == View::Hex && !ordinary)
+        {
+            *view = View::Body;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.headers, false, "正文");
-            ui.selectable_value(&mut self.headers, true, "消息头");
-            if !self.headers {
-                ui.checkbox(&mut self.wrap, "换行");
+            if ws.is_none() {
+                ui.selectable_value(view, View::Body, "正文");
             }
-            let (label, value) = if self.headers {
-                ("复制消息头", head)
+            if detail.stream {
+                *view = View::Body;
             } else {
-                ("复制正文", body)
+                ui.selectable_value(view, View::Headers, "消息头");
+                if structured {
+                    ui.selectable_value(view, View::HeaderFields, "解析头部")
+                        .on_hover_text("查看认证方案和 JSON 格式的消息头");
+                }
+                if self.tab == Tab::Request {
+                    ui.selectable_value(view, View::Parameters, "参数");
+                }
+                ui.selectable_value(view, View::Cookies, "Cookie");
+            }
+            if xml {
+                ui.selectable_value(view, View::XmlTree, "XML 树");
+            }
+            if protobuf {
+                ui.selectable_value(view, View::Protobuf, "Protobuf");
+            }
+            if amf {
+                ui.selectable_value(view, View::Amf, "AMF");
+            }
+            if ordinary {
+                ui.selectable_value(view, View::Hex, "原始 HEX");
+                if self.tab == Tab::Response {
+                    ui.selectable_value(view, View::Validate, "校验");
+                }
+            }
+            if ws.is_none()
+                && !detail.stream
+                && ui
+                    .small_button("保存正文…")
+                    .on_hover_text("保存此方向捕获的字节，保留原有压缩。截断时仅保存已捕获部分。")
+                    .clicked()
+            {
+                action = Some(InspectorAction::SaveBody(self.tab == Tab::Response));
+            }
+            let (label, value) = match view {
+                View::Body => {
+                    ui.checkbox(&mut self.body.wrap, "换行");
+                    ("复制正文", body)
+                }
+                View::Headers => ("复制消息头", head),
+                _ => return,
             };
             if ui
                 .add_enabled(!value.is_empty(), egui::Button::new(label).small())
@@ -138,7 +377,24 @@ impl Inspector {
             }
         });
         ui.separator();
-        if self.headers {
+        if *view != View::Validate {
+            self.validation.cancel_pending();
+        }
+        if *view == View::Validate {
+            if let Some(kind) = self.validation.show(ui, detail) {
+                action = Some(InspectorAction::Revalidate(kind));
+            }
+        } else if *view == View::HeaderFields {
+            self.header_fields.show(ui, head);
+        } else if *view == View::XmlTree {
+            self.xml_tree.show(ui, detail, self.tab);
+        } else if *view == View::Amf {
+            self.amf.show(ui, detail, self.tab);
+        } else if matches!(view, View::Hex | View::Protobuf) {
+            self.payload.show(ui, detail, self.tab, *view);
+        } else if matches!(view, View::Parameters | View::Cookies) {
+            self.fields.show(ui, detail, self.tab, *view);
+        } else if *view == View::Headers {
             ScrollArea::vertical()
                 .id_salt(("header-view", detail.id, self.tab))
                 .show(ui, |ui| {
@@ -162,17 +418,21 @@ impl Inspector {
         } else if body.is_empty() {
             ui.weak("暂无正文");
         } else {
-            self.body(ui, detail.id, detail.updated, body, clipped);
+            self.body
+                .show(ui, (detail.id, self.tab, detail.updated), body, clipped);
         }
         action
     }
+}
 
-    fn body(&mut self, ui: &mut Ui, id: u64, revision: u64, body: &str, clipped: bool) {
-        let source = (id, self.tab, revision);
+impl Body {
+    fn show(&mut self, ui: &mut Ui, source: (u64, Tab, u64), body: &str, clipped: bool) {
+        let (id, tab, _) = source;
         let new_source = self.source != Some(source);
         let new_session = self
             .source
-            .is_none_or(|(old_id, tab, _)| (old_id, tab) != (id, self.tab));
+            .is_none_or(|(old_id, old_tab, _)| (old_id, old_tab) != (id, tab))
+            || (tab == Tab::Grpc && new_source);
         if new_source {
             self.pages = page_starts(body);
             self.page = if new_session {
@@ -256,12 +516,15 @@ impl Inspector {
             (left < right).then_some(left..right)
         });
         let width = ui.available_width().max(60.0);
-        let area = if self.wrap {
+        let mut area = if self.wrap {
             ScrollArea::vertical()
         } else {
             ScrollArea::both()
         };
-        area.id_salt(("body-view", id, self.tab, self.page))
+        if tab == Tab::Grpc && new_source {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.id_salt(("body-view", id, tab, self.page))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let normal = TextFormat {
@@ -365,7 +628,7 @@ mod tests {
         for &start in &pages {
             assert!(text.is_char_boundary(start));
         }
-        let mut inspector = Inspector {
+        let mut inspector = Body {
             pages,
             query: "中🙂".into(),
             ..Default::default()

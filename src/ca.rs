@@ -61,6 +61,30 @@ impl Ca {
         Self::create(dir, &cert_path, &key_path)
     }
 
+    // Offline export only reads the public certificate. Do not create or
+    // modify the CA directory or load a signing key in a CLI process.
+    pub(crate) fn public_der(dir: &Path) -> anyhow::Result<CertificateDer<'static>> {
+        use std::io::Read;
+        let path = dir.join(CA_CERT);
+        let meta = path
+            .symlink_metadata()
+            .context("没有找到现有的 TcpShow 根证书")?;
+        const LIMIT: u64 = 256 * 1024;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() <= LIMIT,
+            "根证书文件无效或过大"
+        );
+        let mut pem = String::new();
+        fs::File::open(path)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut pem)?;
+        anyhow::ensure!(pem.len() as u64 <= LIMIT, "根证书文件过大");
+        let der = first_cert(&pem)?;
+        let params = CertificateParams::from_ca_cert_der(&der).context("解析 CA 证书失败")?;
+        anyhow::ensure!(matches!(params.is_ca, IsCa::Ca(_)), "文件不包含 CA 证书");
+        Ok(der)
+    }
+
     pub fn cert_path(&self) -> PathBuf {
         self.dir.join(CA_CERT)
     }
